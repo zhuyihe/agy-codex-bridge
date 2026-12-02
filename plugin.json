@@ -1,0 +1,12 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "description": "Cross-platform Codex Tasks live board with Node incremental caching, multi-role collaboration, clean-context handoff and desktop notifications; native macOS kqueue/Linux inotify watching and Windows polling fallback.",
+  "version": "0.4.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "列出当前正在运行的 Codex 会话并自动绑定当前项目",
+    "把刚才定好的实现方案交给 Codex 执行，完成后告诉我结果",
+    "检查 Codex 刚才的任务状态和实际修改的文件"
+  ]
+}

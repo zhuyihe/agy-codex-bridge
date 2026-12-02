@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "codex-board": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/codex-board-server",
+        "--data_dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

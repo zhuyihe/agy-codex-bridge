@@ -1,0 +1,764 @@
+// Run with: node tests/test_server_cache.mjs. Uses only Node built-ins; cleans its fixtures.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { performance } from "node:perf_hooks";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cache-check-"));
+const home = path.join(temp, "home");
+const sessions = path.join(home, "sessions", "2026", "11", "29");
+const cwd = path.join(temp, "repo");
+const python = process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
+const realExec = promisify(execFile);
+const handlers = new Map();
+const toolConfigs = new Map();
+const fds = new Map();
+const pythonCalls = [];
+const spawned = [];
+const notifications = [];
+const codexCalls = [];
+const arenaCalls = [];
+const cleanupTimers = [];
+let arenaFixture;
+let arenaMergeConflict = false;
+let unarchiveError = false;
+let queueOutput = "queued";
+let statsHook;
+let rolloutReads = 0, indexReads = 0;
+let now = Date.now();
+
+try {
+  fs.mkdirSync(sessions, { recursive: true });
+  fs.mkdirSync(cwd);
+  execFileSync("git", ["-C", cwd, "init", "-q"]);
+  fs.writeFileSync(path.join(cwd, "tracked.txt"), "initial\n");
+  execFileSync("git", ["-C", cwd, "add", "."]);
+  execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "initial"]);
+  const file = path.join(sessions, "rollout-active.jsonl");
+  const index = path.join(home, "session_index.jsonl");
+  const records = [
+    { type: "session_meta", payload: { id: "active", cwd, originator: "codex_exec", cli_version: "0.166.0", context_window: 3000 } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "你是后端工程师。请实现增量缓存" }] } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn-1", started_at: now / 1000 - 12 } },
+    { type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 1000 }, total_token_usage: { input_tokens: 1200, cached_input_tokens: 900, output_tokens: 200, total_tokens: 1400 } } } },
+    { type: "response_item", payload: { type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch\n*** Update File: x.py\n*** End Patch" } },
+    { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "### **完成**缓存" }] } },
+  ];
+  fs.writeFileSync(file, records.map((r) => JSON.stringify(r)).join("\n") + "\n{bad json\nnull\n42\n");
+  fs.writeFileSync(index, JSON.stringify({ id: "active", thread_name: "缓存任务" }) + "\n");
+  for (let i = 0; i < 174; i++) {
+    const idleFile = path.join(sessions, `rollout-idle-${i}.jsonl`);
+    fs.writeFileSync(idleFile, JSON.stringify({ type: "session_meta", payload: { id: `idle-${i}`, cwd } }) + "\n");
+    if (i === 0) {
+      fs.appendFileSync(idleFile, JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 800, cached_input_tokens: 125, output_tokens: 50, total_tokens: 850 } } } }) + "\n");
+      const yesterday = new Date(now);
+      yesterday.setHours(0, 0, 0, 0);
+      yesterday.setTime(yesterday.getTime() - 1000);
+      fs.utimesSync(idleFile, yesterday, yesterday);
+    }
+  }
+  fs.utimesSync(file, new Date(now), new Date(now + 1000));
+  const instrumentedFs = {
+    ...fs,
+    openSync(file, ...args) { const fd = fs.openSync(file, ...args); fds.set(fd, String(file)); return fd; },
+    closeSync(fd) { fds.delete(fd); return fs.closeSync(fd); },
+    readSync(fd, ...args) { if (fds.get(fd)?.includes("rollout-")) rolloutReads++; return fs.readSync(fd, ...args); },
+    readFileSync(file, ...args) { if (String(file).endsWith("session_index.jsonl")) indexReads++; return fs.readFileSync(file, ...args); },
+  };
+  let schema;
+  schema = new Proxy(() => schema, { get: () => schema });
+  const context = vm.createContext({
+    fs: instrumentedFs, os, path, fileURLToPath, pathToFileURL, Buffer,
+    Date: class extends Date { static now() { return now; } },
+    process: { ...process, argv: [process.execPath, "server", `--data_dir=${temp}/data`], env: { ...process.env, CODEX_HOME: home } },
+    z: schema,
+    execFile(binary, args, options, callback) { notifications.push({ binary, args, options }); callback(new Error("notifications unavailable")); },
+    spawn(binary, args, options) {
+      const child = new EventEmitter();
+      Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null });
+      child.kill = (signal) => {
+        child.lastSignal = signal;
+        if (signal === "SIGTERM") queueMicrotask(() => child.emit("close", null, signal));
+        return true;
+      };
+      spawned.push({ binary, args, options, child });
+      return child;
+    },
+    promisify: () => async (binary, args, options) => {
+      if (args.includes("queue")) {
+        codexCalls.push({ binary, args, options });
+        return { stdout: queueOutput, stderr: "" };
+      }
+      if (binary === "git" && args.includes("--numstat") && statsHook) {
+        const hook = statsHook;
+        statsHook = undefined;
+        await hook();
+      }
+      if (args.includes("unarchive")) {
+        codexCalls.push({ binary, args, options });
+        if (unarchiveError) throw new Error("unarchive failed");
+        return { stdout: "", stderr: "" };
+      }
+      if (args[0]?.endsWith("codex_ctl.py")) {
+        pythonCalls.push(args[1]);
+        if (args[1].startsWith("arena-")) {
+          arenaCalls.push(Array.from(args.slice(1)));
+          if (args[1] === "arena-prep") return { stdout: JSON.stringify(arenaFixture) };
+          if (args[1] === "arena-merge" && arenaMergeConflict) {
+            throw Object.assign(new Error("merge conflict"), { code: 2, stdout: JSON.stringify({ status: "conflict", conflicts: ["tracked.txt"] }) });
+          }
+          return { stdout: JSON.stringify({ status: args[1] === "arena-merge" ? "merged" : "discarded" }) };
+        }
+      }
+      return realExec(binary, args, { ...options, env: { ...process.env, CODEX_HOME: home } });
+    },
+    McpServer: class { registerResource() {} registerTool(name, config, handler) { handlers.set(name, handler); toolConfigs.set(name, config); } },
+    StdioServerTransport: class {},
+    setTimeout(callback, ms) {
+      if (ms === 60000) { cleanupTimers.push(callback); return { unref() {} }; }
+      return setTimeout(callback, ms);
+    },
+    clearTimeout,
+  });
+  const sourcePath = path.join(root, "mcp-app", "server.mjs");
+  const source = fs.readFileSync(sourcePath, "utf8").replace(/^import .*;\n/gm, "")
+    .replace("fileURLToPath(import.meta.url)", JSON.stringify(sourcePath)).replace("await server.connect(transport);", "");
+  vm.runInContext(source, context, { filename: sourcePath });
+  const list = () => handlers.get("app_list_tasks")({ limit: 150 });
+  const start = performance.now();
+  // Even a cold one-row query must index metrics for every rollout, beyond the UI cap.
+  const coldFiltered = (await handlers.get("app_list_tasks")({ query: "缓存任务", limit: 1 })).structuredContent;
+  assert.equal(coldFiltered.metrics.total_threads, 175);
+  assert.equal(coldFiltered.metrics.total_input_tokens, 2000);
+  const first = (await list()).structuredContent;
+  const coldMs = performance.now() - start;
+  assert.equal(first.total_count, 150);
+  assert.deepEqual(JSON.parse(JSON.stringify(first.metrics)), {
+    total_threads: 175, today_active_threads: 174, total_input_tokens: 2000, total_cached_tokens: 1025, cache_hit_rate: 51.3,
+  });
+  const coldReads = rolloutReads;
+  const warmStart = performance.now();
+  await list();
+  const warmMs = performance.now() - warmStart;
+  assert.equal(rolloutReads, coldReads, "cache hit must not read rollout content");
+  assert.equal(indexReads, 1, "unchanged session index must reuse its Map");
+  assert.ok(!pythonCalls.includes("threads"), "list must not start Python");
+  assert.deepEqual((await handlers.get("app_list_tasks")({ query: "缓存任务", limit: 1 })).structuredContent.metrics, first.metrics, "global metrics ignore display filters");
+  assert.deepEqual((await handlers.get("open_codex_board")()).structuredContent.metrics, first.metrics);
+  assert.equal(rolloutReads, coldReads, "metrics must not add rollout reads");
+  await handlers.get("app_get_timeline")({ thread_id: "idle-0" });
+  assert.deepEqual((await list()).structuredContent.metrics, coldFiltered.metrics, "point queries cannot gradually increase global metrics");
+
+  const trackedFile = path.join(temp, "data", "tasks.json");
+  for (let i = 0; i < 51; i++) vm.runInContext(`upsertTrackedTask({thread_id:"tracked-${i}",status:"idle"})`, context);
+  let trackedRows = JSON.parse(fs.readFileSync(trackedFile, "utf8"));
+  assert.equal(trackedRows.length, 50);
+  assert.equal(trackedRows[0].thread_id, "tracked-50", "the 51st launch must survive the retention cap");
+  assert.ok(!trackedRows.some((task) => task.thread_id === "tracked-0"));
+  vm.runInContext('upsertTrackedTask({thread_id:"tracked-1",status:"running"});upsertTrackedTask({thread_id:"tracked-51",status:"idle"})', context);
+  trackedRows = JSON.parse(fs.readFileSync(trackedFile, "utf8"));
+  assert.ok(trackedRows.some((task) => task.thread_id === "tracked-1"), "updating an older active task makes it recent");
+  fs.writeFileSync(trackedFile, "[]");
+
+  const code = `import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; codex_ctl.time.time=lambda: float(sys.argv[3]); print(json.dumps(codex_ctl.summarize_rollout(sys.argv[2], {'active':'缓存任务'}),ensure_ascii=False))`;
+  const expected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "codex-bridge", "scripts"), file, String(now / 1000)], { encoding: "utf8" }));
+  const actual = first.tasks.find((t) => t.thread_id === "active");
+  assert.equal(actual.turn_started_at, records[2].payload.started_at);
+  assert.equal(actual.active_step, "修改 x.py");
+  assert.deepEqual(JSON.parse(JSON.stringify(actual.token_stats)), records[3].payload.info.total_token_usage);
+  const idle = first.tasks.find((t) => t.thread_id === "idle-173");
+  assert.equal(idle.turn_started_at, null);
+  assert.equal(idle.active_step, "");
+  assert.equal(idle.token_stats, null);
+  for (const [key, value] of Object.entries(expected)) {
+    if (["turn_started_at", "active_step", "token_stats"].includes(key)) continue; // New fields follow the board contract asserted above.
+    assert.deepEqual(JSON.parse(JSON.stringify(actual[key])), value, `Python summary parity: ${key}`);
+  }
+  const ratios = [[1225, 10000], [105, 10000], [15, 10000], [225, 10000], [78000, 475000]];
+  const rounded = JSON.parse(execFileSync(python, ["-c", "import json,sys; print(json.dumps([round(a*100/b,1) for a,b in json.loads(sys.argv[1])]))", JSON.stringify(ratios)], { encoding: "utf8" }));
+  for (let i = 0; i < ratios.length; i++) {
+    const [used, window] = ratios[i];
+    assert.equal(vm.runInContext(`contextUsage({info:{last_token_usage:{input_tokens:${used}},model_context_window:${window}}},{}).percent`, context), rounded[i]);
+  }
+
+  const summarize = (events) => {
+    const text = events.map((event) => JSON.stringify(event)).join("\n");
+    return JSON.parse(JSON.stringify(vm.runInContext(`summarizeRolloutContent(${JSON.stringify(text)}, ${JSON.stringify(text)}, "fixture", {size:1,mtimeMs:${now}})`, context)));
+  };
+  const stepEvents = [...records,
+    { type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "cat README.md" }) } },
+  ];
+  assert.equal(summarize(stepEvents).active_step, "查看 cat README.md", "latest tool replaces earlier patch step");
+  stepEvents.push({ type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "node tests/check.mjs" }) } });
+  assert.equal(summarize(stepEvents).active_step, "运行 node tests/check.mjs");
+  stepEvents.push({ type: "event_msg", payload: { type: "task_complete" } });
+  assert.equal(summarize(stepEvents).active_step, "");
+  stepEvents.push({ type: "event_msg", payload: { type: "task_started", started_at: 1234 } });
+  assert.equal(summarize(stepEvents).turn_started_at, 1234);
+  assert.equal(summarize(stepEvents).active_step, "", "new turn cannot inherit an old step");
+  stepEvents.push(records[4], { type: "event_msg", payload: { type: "turn_aborted" } });
+  assert.equal(summarize(stepEvents).active_step, "");
+  stepEvents.push({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 2500, cached_input_tokens: 0, output_tokens: 300, total_tokens: 2800 } } } });
+  assert.deepEqual(summarize(stepEvents).token_stats, stepEvents.at(-1).payload.info.total_token_usage, "latest cumulative usage wins");
+
+  const toolOutput = (output, extra = {}) => ({ type: "response_item", payload: { type: "function_call_output", output, ...extra } });
+  const failures = [toolOutput("Process exited with code 1"), toolOutput("Script failed"), toolOutput("Traceback: boom\nFAILED")];
+  const guardEvents = [records[0], records[2], ...failures];
+  assert.equal(summarize(guardEvents).guard_alert.kind, "doom_loop");
+  assert.equal(summarize(guardEvents).guard_alert.count, 3);
+  assert.equal(summarize([...guardEvents, failures[0]]).guard_alert.count, 4);
+  assert.equal(summarize([...guardEvents, toolOutput("exit code: 0")]).guard_alert, null, "success resets failure streak");
+  assert.equal(summarize([...guardEvents, records[2], failures[0]]).guard_alert, null, "a new task clears previous failures");
+  for (const output of ['{"exit_code":1}', 'Exit code: 0\nexample: {"exit_code":1}\nFAILED', "Wall time: 1s\nScript completed\nFAILED", "0 failures\nFAILED"]) {
+    assert.equal(summarize([records[0], records[2], ...Array(3).fill(toolOutput(output))]).guard_alert, null, output);
+  }
+  for (const output of ["Exit code: 12", "Command exited with code 2"]) {
+    assert.equal(summarize([records[0], records[2], ...Array(3).fill(toolOutput(output))]).guard_alert.count, 3);
+  }
+  for (const output of ["exit status: -1", { exit_code: 2, output: "boom" }, [{ text: "FAILED" }]]) {
+    assert.equal(summarize([records[0], records[2], ...Array(3).fill(toolOutput(output))]).guard_alert.count, 3);
+  }
+  assert.equal(summarize([records[0], ...Array(3).fill(toolOutput("boom", { exit_code: 1 }))]).guard_alert.count, 3);
+  const scopeMeta = (scope) => ({ type: "session_meta", payload: { ...records[0].payload, ...scope } });
+  for (const role of ["research", "review"]) {
+    assert.equal(summarize([scopeMeta({ role }), records[2], records[4]]).guard_alert.kind, "scope_violation");
+  }
+  const scoped = scopeMeta({ allowed_files: ["x.py", "src/ok.mjs"] });
+  assert.equal(summarize([scoped, records[2], records[4]]).guard_alert, null);
+  const writeCall = (name, args) => ({ type: "response_item", payload: { type: "function_call", name, arguments: JSON.stringify(args) } });
+  for (const call of [
+    writeCall("write_file", { path: "src/no.mjs", content: "x" }),
+    writeCall("exec_command", { cmd: "echo hi > src/no.mjs" }),
+    writeCall("exec_command", { cmd: "python -c \"from pathlib import Path; Path('src/no.mjs').write_text('x')\"" }),
+    writeCall("exec_command", { cmd: "node -e \"fs.writeFileSync('src/no.mjs', 'x')\"" }),
+    writeCall("exec_command", { cmd: "rm -f src/no.mjs" }),
+    writeCall("exec_command", { cmd: "rm -f src/no.mjs 2>&1" }),
+    writeCall("exec_command", { cmd: "node check.mjs 2>src/no.mjs" }),
+    writeCall("exec_command", { cmd: 'echo "literal > ignored.py" > "src/no.mjs"' }),
+  ]) {
+    assert.deepEqual(summarize([scoped, records[2], call]).guard_alert.files, ["src/no.mjs"]);
+  }
+  const patchScope = summarize([scoped, records[2], { type: "response_item", payload: {
+    type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch\n*** Update File: x.py\n*** Move to: moved.py\n*** Delete File: deleted.py\n*** End Patch",
+  } }]);
+  assert.deepEqual(patchScope.guard_alert.files, ["moved.py", "deleted.py"]);
+  assert.equal(summarize([scoped, records[2], writeCall("write_file", { path: path.join(cwd, "x.py") })]).guard_alert, null, "absolute allowed paths normalize against cwd");
+  assert.equal(summarize([scoped, records[2], writeCall("write_file", { path: "x.py", content: "fs.writeFileSync('outside.py', 'x')" })]).guard_alert, null, "written content is not an executed command");
+  assert.equal(summarize([scoped, records[2], writeCall("exec_command", { cmd: "rg apply_patch README.md" })]).guard_alert, null, "mentions of write tools are not writes");
+  for (const cmd of [
+    `rg "writeFileSync('outside.py')" src`,
+    `grep 'echo hi > outside.py' README.md`,
+    `git grep "Path('outside.py').write_text('x')"`,
+    `sed -n '/echo hi > outside.py/p' README.md`,
+    `rg '*** Update File: outside.py' README.md`,
+    `echo 'quoted > outside.py'`,
+    `echo ok 2>&1`,
+  ]) assert.equal(summarize([scoped, records[2], writeCall("exec_command", { cmd })]).guard_alert, null, cmd);
+  assert.deepEqual(summarize([scoped, records[2], writeCall("exec_command", { cmd: `rg 'writeFileSync()' src; echo x > outside.py` })]).guard_alert.files, ["outside.py"]);
+  const external = (text) => ({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } });
+  assert.deepEqual(summarize([scoped, records[2], external("[external_agent_tool_call: Bash]\ndescription: edit\ncommand: echo x > outside.py\n[/external_agent_tool_call]")]).guard_alert.files, ["outside.py"]);
+  assert.deepEqual(summarize([scoped, records[2], external("[external_agent_tool_call: Write]\nfile_path: outside.py\ninput: content\n[/external_agent_tool_call]")]).guard_alert.files, ["outside.py"]);
+  assert.equal(summarize([records[0], records[2], external("[external_agent_tool_result]Exit code: 2[/external_agent_tool_result]".repeat(3))]).guard_alert.count, 3);
+  assert.equal(summarize([records[0], records[2], external('[external_agent_tool_result]{"exit_code":1}[/external_agent_tool_result]'.repeat(3))]).guard_alert, null);
+  assert.equal(summarize([scoped, records[2], writeCall("functions.exec", "items.map(item => item.name)")]).guard_alert, null, "JavaScript arrows are not shell redirections");
+  assert.equal(summarize([scoped, records[4], records[2]]).guard_alert, null, "new turn clears scope violations");
+  const guardParity = JSON.parse(execFileSync(python, ["-c",
+    "import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; print(json.dumps([codex_ctl.detect_shadow_guard(events,scope) for events,scope in json.loads(sys.argv[2])],ensure_ascii=False))",
+    path.join(root, "skills", "codex-bridge", "scripts"), JSON.stringify([[guardEvents, {}], [[records[0], records[2], records[4]], { role: "review", cwd }]]),
+  ], { encoding: "utf8" }));
+  assert.deepEqual(summarize(guardEvents).guard_alert, guardParity[0], "Doom Loop matches Python guard");
+  assert.deepEqual(summarize([scopeMeta({ role: "review" }), records[2], records[4]]).guard_alert, guardParity[1], "patch scope matches Python guard");
+
+  now += 100000;
+  assert.equal((await list()).structuredContent.tasks.find((t) => t.thread_id === "active").stalled, true);
+  now += 1800000;
+  const stale = (await list()).structuredContent.tasks.find((t) => t.thread_id === "active");
+  assert.equal(stale.status, "stale"); assert.equal(stale.stalled, false);
+  assert.equal(rolloutReads, coldReads, "clock changes must not reread files");
+  now = Date.now();
+  fs.appendFileSync(index, JSON.stringify({ id: "active", thread_name: "更新标题" }) + "\n");
+  assert.equal((await list()).structuredContent.tasks.find((t) => t.thread_id === "active").thread_name, "更新标题");
+  assert.equal(rolloutReads, coldReads);
+  const before = fs.statSync(file);
+  fs.appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: "done" } }) + "\n");
+  fs.utimesSync(file, before.atime, before.mtime); // Size alone must invalidate.
+  assert.equal((await list()).structuredContent.tasks.find((t) => t.thread_id === "active").status, "idle");
+  assert.ok(rolloutReads > coldReads);
+  let reads = rolloutReads;
+  fs.utimesSync(file, new Date(), new Date(Date.now() + 2000)); // mtime alone must invalidate.
+  await list(); assert.ok(rolloutReads > reads);
+
+  const timeline = () => handlers.get("app_get_timeline")({ thread_id: "active", limit: 40 });
+  await timeline();
+  const parsed = pythonCalls.filter((cmd) => cmd === "timeline").length;
+  reads = rolloutReads;
+  fs.appendFileSync(path.join(cwd, "tracked.txt"), "added\n");
+  const changed = (await timeline()).structuredContent;
+  assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed, "timeline cache must avoid Python parsing");
+  assert.equal(rolloutReads, reads);
+  assert.equal(changed.changed_files.find((f) => f.rel === "tracked.txt").added, 1, "Git data stays fresh on a timeline cache hit");
+  await handlers.get("app_get_timeline")({ thread_id: "active", limit: 20 });
+  await timeline();
+  assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed + 1, "different limits retain independent cached timelines");
+  fs.appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } }) + "\n");
+  assert.equal((await timeline()).structuredContent.status, "running");
+  assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed + 2);
+  now = Math.floor(fs.statSync(file).mtimeMs / 1000) * 1000;
+  vm.runInContext('upsertTrackedTask({thread_id:"active",status:"failed",error:"resume crashed",role:"review",model:"test-model",label:"失败任务",allowed_files:["x.py"]})', context);
+  for (const task of [(await handlers.get("app_list_tasks")({ query: "active" })).structuredContent.tasks[0], (await timeline()).structuredContent]) {
+    assert.equal(task.status, "failed", "tracked failure at the rollout timestamp takes precedence");
+    assert.equal(task.error, "resume crashed");
+    assert.equal(task.role, "review");
+    assert.equal(task.role_label, "审查");
+    assert.equal(task.model, "test-model");
+    assert.equal(task.label, "失败任务");
+    assert.deepEqual(Array.from(task.allowed_files), ["x.py"]);
+    assert.equal(task.stoppable, false);
+    assert.equal(task.archived, false);
+  }
+  vm.runInContext('upsertTrackedTask({thread_id:"active",status:"aborted"})', context);
+  assert.equal((await timeline()).structuredContent.status, "aborted");
+  assert.equal((await handlers.get("app_list_tasks")({ query: "active" })).structuredContent.tasks[0].status, "aborted");
+  fs.utimesSync(file, new Date(now + 2000), new Date(now + 2000));
+  assert.equal((await timeline()).structuredContent.status, "running", "a newer rollout supersedes an old tracked terminal state");
+  assert.equal((await handlers.get("app_list_tasks")({ query: "active" })).structuredContent.tasks[0].status, "running");
+  fs.writeFileSync(trackedFile, "[]");
+  now = Date.now();
+  const largeFile = path.join(sessions, "rollout-large.jsonl");
+  fs.writeFileSync(largeFile, [
+    { type: "session_meta", payload: { id: "large", cwd, originator: "codex_exec" } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "继续在当前仓库 /repo 实施【缓存优化】" }] } },
+    { type: "response_item", payload: { type: "function_call_output", output: "x".repeat(70000) } },
+    { type: "event_msg", payload: { type: "task_complete", last_agent_message: "large done" } },
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const largeExpected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "codex-bridge", "scripts"), largeFile, String(now / 1000)], { encoding: "utf8" }));
+  const large = (await list()).structuredContent.tasks.find((t) => t.thread_id === "large");
+  for (const [key, value] of Object.entries(largeExpected)) {
+    if (["turn_started_at", "active_step", "token_stats"].includes(key)) continue;
+    assert.deepEqual(JSON.parse(JSON.stringify(large[key])), value, `64KB tail parity: ${key}`);
+  }
+
+  const archiveDir = path.join(home, "archived_sessions", "2026", "11");
+  fs.mkdirSync(archiveDir, { recursive: true });
+  for (let i = 0; i < 33; i++) {
+    const archivedFile = path.join(archiveDir, `rollout-archived-${i}.jsonl`);
+    fs.writeFileSync(archivedFile, [
+      { type: "session_meta", payload: { id: `archived-${i}`, cwd } },
+      { type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 999999, cached_input_tokens: 999999 } } } },
+      { type: "event_msg", payload: { type: "task_complete" } },
+    ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+    fs.utimesSync(archivedFile, new Date(now - i * 1000), new Date(now - i * 1000));
+  }
+  vm.runInContext('upsertTrackedTask({thread_id:"archived-0",role:"review",label:"已归档审阅",model:"archive-model",allowed_files:["archived.txt"]})', context);
+  for (const name of ["app_list_archived", "app_unarchive_task"]) assert.deepEqual(Array.from(toolConfigs.get(name)._meta.ui.visibility), ["app"]);
+  const listArchived = (args) => handlers.get("app_list_archived")(args);
+  const metricsBeforeArchive = (await list()).structuredContent.metrics;
+  const archives = (await listArchived()).structuredContent;
+  assert.equal(archives.total_count, 33);
+  assert.equal(archives.tasks.length, 30);
+  assert.equal(archives.tasks[0].thread_id, "archived-0");
+  assert.equal(archives.tasks[0].label, "已归档审阅");
+  assert.equal(archives.tasks[0].role, "review");
+  for (const task of archives.tasks) assert.equal(task.archived, true);
+  reads = rolloutReads;
+  assert.equal((await listArchived({ limit: 2 })).structuredContent.tasks.length, 2);
+  assert.deepEqual((await list()).structuredContent.metrics, metricsBeforeArchive, "archived tokens must not affect active metrics");
+  await listArchived();
+  assert.equal(rolloutReads, reads, "alternating active/archived lists must preserve both caches");
+  const archivedDetail = (await handlers.get("app_get_timeline")({ thread_id: "archived-0" })).structuredContent;
+  assert.equal(archivedDetail.archived, true);
+  assert.equal(archivedDetail.role, "review");
+  assert.equal(archivedDetail.role_label, "审查");
+  assert.equal(archivedDetail.model, "archive-model");
+  assert.equal(archivedDetail.label, "已归档审阅");
+  assert.equal(archivedDetail.stoppable, false);
+  assert.deepEqual(Array.from(archivedDetail.allowed_files), ["archived.txt"]);
+  assert.ok(archivedDetail.timeline.length > 0, "archived rollout must use the real timeline parser");
+  assert.deepEqual((await list()).structuredContent.metrics, metricsBeforeArchive);
+  const archivedFile = path.join(archiveDir, "rollout-archived-0.jsonl");
+  fs.appendFileSync(archivedFile, JSON.stringify({ type: "event_msg", payload: { type: "task_started", started_at: 5678 } }) + "\n");
+  const changedArchive = (await listArchived()).structuredContent.tasks.find((t) => t.thread_id === "archived-0");
+  assert.equal(changedArchive.turn_started_at, 5678);
+  assert.equal(rolloutReads, reads + 2, "only changed archive gets its head/tail reread");
+  fs.unlinkSync(path.join(archiveDir, "rollout-archived-32.jsonl"));
+  assert.equal((await listArchived()).structuredContent.total_count, 32);
+  assert.equal(vm.runInContext('Array.from(threadSummaryCache.values()).some((e) => e.summary?.thread_id === "archived-32")', context), false);
+  const restore = handlers.get("app_unarchive_task");
+  unarchiveError = true;
+  await assert.rejects(restore({ thread_id: "archived-0" }), /unarchive failed/);
+  assert.equal(vm.runInContext(`threadSummaryCache.has(${JSON.stringify(archivedFile)})`, context), true, "failed restore retains cache");
+  unarchiveError = false;
+  const restored = (await restore({ thread_id: "archived-0" })).structuredContent;
+  assert.deepEqual(JSON.parse(JSON.stringify(restored)), { status: "unarchived", thread_id: "archived-0" });
+  assert.deepEqual(Array.from(codexCalls.at(-1).args), ["unarchive", "archived-0"]);
+  assert.equal(codexCalls.at(-1).options.windowsHide, true);
+  assert.equal(vm.runInContext(`threadSummaryCache.has(${JSON.stringify(archivedFile)})`, context), false);
+  const restoredFile = path.join(sessions, "rollout-restored.jsonl");
+  fs.renameSync(archivedFile, restoredFile); // Simulate the native CLI moving the rollout.
+  assert.equal((await listArchived()).structuredContent.total_count, 31);
+  assert.ok((await list()).structuredContent.tasks.some((t) => t.thread_id === "archived-0"));
+  fs.unlinkSync(restoredFile);
+
+  const winBin = path.join(temp, "npm", "codex.cmd");
+  const winLauncher = path.join(temp, "npm", "node_modules", "@openai", "codex", "bin", "codex.js");
+  fs.mkdirSync(path.dirname(winLauncher), { recursive: true });
+  fs.writeFileSync(winBin, "", { mode: 0o755 });
+  fs.writeFileSync(winLauncher, "");
+  context.process.platform = "win32";
+  context.process.env.CODEX_BIN = winBin;
+  await restore({ thread_id: "archived-1" });
+  assert.equal(codexCalls.at(-1).binary, process.execPath);
+  assert.deepEqual(Array.from(codexCalls.at(-1).args), [winLauncher, "unarchive", "archived-1"]);
+  context.process.platform = process.platform;
+  delete context.process.env.CODEX_BIN;
+
+  assert.equal((await handlers.get("app_get_prefs")()).structuredContent.notifications_enabled, true);
+  assert.equal((await handlers.get("app_get_prefs")()).structuredContent.locale_override, "auto");
+  await handlers.get("app_set_prefs")({ notifications_enabled: false });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(temp, "data", "prefs.json"), "utf8")).notifications_enabled, false);
+  assert.equal(vm.runInContext("loadPrefs().notifications_enabled", context), false, "prefs survive a fresh disk read");
+  assert.equal(vm.runInContext("loadPrefs().locale_override", context), "auto", "legacy notification-only updates keep locale default");
+  for (const locale of ["zh-CN", "en", "auto"]) {
+    const saved = (await handlers.get("app_set_prefs")({ locale_override: locale })).structuredContent;
+    assert.equal(saved.locale_override, locale);
+    assert.equal(saved.notifications_enabled, false, "language-only updates preserve notifications");
+    assert.equal(vm.runInContext("loadPrefs().locale_override", context), locale);
+    assert.equal((await handlers.get("app_get_prefs")()).structuredContent.locale_override, locale);
+  }
+  await handlers.get("app_set_prefs")({ locale_override: "en" });
+  await handlers.get("app_notify")({ title: "done", body: "task", event_key: "muted" });
+  assert.equal(notifications.length, 0);
+  await handlers.get("app_set_prefs")({ notifications_enabled: true });
+  assert.equal(vm.runInContext("loadPrefs().locale_override", context), "en", "notification-only update preserves chosen language");
+  const prefsFile = path.join(temp, "data", "prefs.json");
+  fs.writeFileSync(prefsFile, JSON.stringify({ notifications_enabled: false }));
+  assert.equal(vm.runInContext("loadPrefs().locale_override", context), "auto", "old prefs files receive locale default");
+  fs.writeFileSync(prefsFile, JSON.stringify({ locale_override: "invalid" }));
+  assert.equal(vm.runInContext("loadPrefs().locale_override", context), "auto");
+  assert.equal(vm.runInContext("loadPrefs().notifications_enabled", context), true);
+  await handlers.get("app_set_prefs")({ notifications_enabled: true });
+  context.process.platform = "darwin";
+  const notice = { title: 'title " & unsafe', body: 'body \\"; display dialog "no"', event_key: "same-event" };
+  await handlers.get("app_notify")(notice);
+  await handlers.get("app_notify")(notice);
+  assert.equal(notifications.length, 1, "two panels must not notify the same event twice");
+  assert.equal(notifications[0].args.at(-2), notice.title);
+  assert.equal(notifications[0].args.at(-1), notice.body);
+  assert.ok(!notifications[0].args[1].includes(notice.body), "AppleScript source must not contain user text");
+  assert.equal(notifications[0].options.timeout, 3000);
+  context.process.platform = process.platform;
+
+  const handoffRecords = [records[0]];
+  for (const i of [1, 2, 3]) {
+    handoffRecords.push(
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: i === 1 ? "obsolete task" : `recent task ${i}` }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", phase: "commentary", content: [{ type: "output_text", text: "internal commentary" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: `conclusion ${i}` }] } },
+      { type: "event_msg", payload: { type: "task_complete", last_agent_message: `conclusion ${i}` } },
+    );
+  }
+  fs.writeFileSync(file, handoffRecords.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  vm.runInContext('upsertTrackedTask({thread_id:"active",role:"review",label:"审阅缓存",model:"old-model",sandbox:"workspace-write",allowed_files:["tracked.txt"]})', context);
+  const handoff = (await handlers.get("app_handoff_task")({ thread_id: "active", extra_instruction: "只审查，不提交", model: "custom-model" })).structuredContent;
+  assert.equal(handoff.handoff_from, "active"); assert.equal(handoff.role, "review"); assert.equal(handoff.cwd, cwd);
+  assert.equal(handoff.status, "spawning");
+  const launch = spawned.at(-1);
+  assert.equal(launch.args[0], "exec"); assert.ok(!launch.args.includes("resume"));
+  assert.equal(launch.args[launch.args.indexOf("-s") + 1], "workspace-write", "unchanged roles inherit the explicit sandbox");
+  assert.equal(launch.args[launch.args.indexOf("-m") + 1], "custom-model");
+  const prompt = launch.args.at(-1);
+  for (const text of ["前序会话背景与目标", "已完成结论", "当前改动文件", "用户补充要求", "recent task 2", "recent task 3", "conclusion 2", "conclusion 3", "tracked.txt", "只审查，不提交", "P0/P1"]) assert.ok(prompt.includes(text), text);
+  for (const text of ["obsolete task", "conclusion 1", "internal commentary"]) assert.ok(!prompt.includes(text), text);
+  const tasksFile = path.join(temp, "data", "tasks.json");
+  assert.equal(JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((t) => t.local_id === handoff.local_id).handoff_from, "active");
+  const handoffMeta = JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((t) => t.local_id === handoff.local_id);
+  assert.equal(handoffMeta.sandbox, "workspace-write");
+  assert.deepEqual(handoffMeta.allowed_files, ["tracked.txt"]);
+  launch.child.stdout.write('{"type":"thread.started","thread_id":"new-handoff"}\n');
+  launch.child.emit("close", 0, null);
+  assert.equal(JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((t) => t.thread_id === "new-handoff").handoff_from, "active");
+  await handlers.get("app_handoff_task")({ thread_id: "active", role: "research" });
+  assert.equal(spawned.at(-1).args[spawned.at(-1).args.indexOf("-s") + 1], "read-only", "switching roles selects the new role default");
+  spawned.at(-1).child.emit("close", 0, null);
+
+  now = Math.max(now, Math.ceil(fs.statSync(file).mtimeMs) + 1000);
+  const guidance = handlers.get("app_send_guidance");
+  const resumed = (await guidance({ thread_id: "active", message: "继续审阅" })).structuredContent;
+  const resumeWorker = spawned.at(-1);
+  assert.equal(resumed.mode, "exec_resume");
+  assert.deepEqual(Array.from(resumeWorker.args.slice(0, 4)), ["exec", "resume", "-c", 'sandbox_mode="workspace-write"']);
+  assert.ok(resumeWorker.args.at(-1).includes("- tracked.txt"));
+  assert.ok(resumeWorker.args.at(-1).includes("P0/P1"));
+  resumeWorker.child.stderr.write("resuming review\n");
+  const resumedDetail = (await timeline()).structuredContent;
+  assert.equal(resumedDetail.stoppable, true, "resumed processes are registered before emitting thread.started");
+  assert.equal(resumedDetail.status, "running");
+  assert.deepEqual(Array.from(resumedDetail.live_tail), ["resuming review"]);
+  await handlers.get("app_stop_task")({ thread_id: "active" });
+  assert.equal(resumeWorker.child.lastSignal, "SIGINT");
+  assert.equal((await timeline()).structuredContent.status, "aborted");
+  resumeWorker.child.emit("close", null, "SIGINT");
+  assert.equal((await timeline()).structuredContent.stoppable, false);
+  vm.runInContext('upsertTrackedTask({thread_id:"active",role:"research",sandbox:undefined,status:"idle"})', context);
+  await guidance({ thread_id: "active", message: "继续调研" });
+  assert.equal(spawned.at(-1).args[3], 'sandbox_mode="read-only"', "read-only roles default correctly on resume");
+  spawned.at(-1).child.emit("close", 1, null);
+  assert.equal((await timeline()).structuredContent.status, "failed");
+  assert.match((await timeline()).structuredContent.error, /code 1/);
+  vm.runInContext('upsertTrackedTask({thread_id:"active",status:"idle"})', context);
+
+  const queueFile = path.join(sessions, "rollout-queue.jsonl");
+  fs.writeFileSync(queueFile, [
+    { type: "session_meta", payload: { id: "queue-thread", cwd, originator: "desktop" } },
+    { type: "event_msg", payload: { type: "task_complete" } },
+  ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+  vm.runInContext('upsertTrackedTask({thread_id:"queue-thread",role:"review",allowed_files:["safe.txt"]})', context);
+  const beforeQueue = spawned.length;
+  assert.equal((await guidance({ thread_id: "queue-thread", message: "继续" })).structuredContent.mode, "queue");
+  assert.equal(spawned.length, beforeQueue);
+  assert.ok(codexCalls.at(-1).args.includes("--resume"));
+  queueOutput = "Warning: no active session to resume";
+  assert.equal((await guidance({ thread_id: "queue-thread", message: "继续" })).structuredContent.mode, "exec_resume");
+  assert.equal(spawned.at(-1).args[3], 'sandbox_mode="read-only"');
+  assert.ok(spawned.at(-1).args.at(-1).includes("- safe.txt"));
+  assert.equal(vm.runInContext('activeChildren.has("queue-thread")', context), true);
+  spawned.at(-1).child.emit("close", 0, null);
+  queueOutput = "queued";
+  fs.unlinkSync(queueFile);
+  for (const [role, instruction] of [["dev", "实施"], ["research", "只读调研"], ["review", "P0/P1"], ["test", "验证测试"], ["ops", "可回滚"]]) {
+    now++;
+    await handlers.get("app_spawn_task")({ cwd, message: "work", role, model: "free-model" });
+    const task = spawned.at(-1);
+    assert.ok(task.args.at(-1).includes(instruction));
+    assert.equal(task.args[task.args.indexOf("-m") + 1], "free-model");
+    task.child.emit("close", 0, null);
+  }
+
+  const guardFile = path.join(sessions, "rollout-guard-cache.jsonl");
+  const guardId = "guard-cache";
+  const guardFixture = [
+    { type: "session_meta", payload: { id: guardId, cwd, originator: "codex_exec" } }, records[2], records[4],
+    ...failures.slice(0, 2),
+    { type: "response_item", payload: { type: "reasoning", summary: "x".repeat(300000) } },
+  ];
+  fs.writeFileSync(guardFile, guardFixture.map((event) => JSON.stringify(event)).join("\n") + "\n");
+  vm.runInContext('upsertTrackedTask({thread_id:"guard-cache",role:"dev",allowed_files:["x.py"]})', context);
+  const guardList = async () => (await handlers.get("app_list_tasks")({ query: guardId })).structuredContent.tasks.find((task) => task.thread_id === guardId);
+  assert.equal((await guardList()).guard_alert, null);
+  reads = rolloutReads;
+  await guardList();
+  assert.equal(rolloutReads, reads, "warm Guard must reuse cached state");
+  const thirdFailure = JSON.stringify(failures[2]);
+  fs.appendFileSync(guardFile, thirdFailure.slice(0, 40));
+  assert.equal((await guardList()).guard_alert, null, "an unfinished JSONL event waits for its remaining bytes");
+  fs.appendFileSync(guardFile, thirdFailure.slice(40) + "\n");
+  assert.equal((await guardList()).guard_alert.count, 3, "failure count survives a turn larger than the 64KB tail");
+  assert.equal((await handlers.get("app_get_timeline")({ thread_id: guardId })).structuredContent.guard_alert.count, 3);
+  fs.appendFileSync(guardFile, JSON.stringify(toolOutput("exit code: 0")) + "\n");
+  assert.equal((await guardList()).guard_alert, null);
+  reads = rolloutReads;
+  vm.runInContext('upsertTrackedTask({thread_id:"guard-cache",allowed_files:["other.py"]})', context);
+  assert.deepEqual(Array.from((await guardList()).guard_alert.files), ["x.py"], "task scope is applied even when its patch precedes the cached tail");
+  assert.equal(rolloutReads, reads, "changing task scope must not reread rollout content");
+  assert.equal((await handlers.get("app_get_timeline")({ thread_id: guardId })).structuredContent.guard_alert.kind, "scope_violation");
+  fs.appendFileSync(guardFile, JSON.stringify(records[2]) + "\n");
+  assert.equal((await guardList()).guard_alert, null);
+  fs.unlinkSync(guardFile);
+
+  const liveTask = (await handlers.get("app_spawn_task")({ cwd, message: "只允许修改以下文件：\n- `x.py`\n- src/ok.mjs\n\n完成工作", role: "dev" })).structuredContent;
+  const liveWorker = spawned.at(-1);
+  const trackedLive = JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.local_id === liveTask.local_id);
+  assert.deepEqual(trackedLive.allowed_files, ["x.py", "src/ok.mjs"]);
+  liveWorker.child.stderr.write("starting ");
+  liveWorker.child.stderr.write("worker\n");
+  const emitEvent = (worker, event) => worker.child.stdout.write(JSON.stringify(event) + "\n");
+  emitEvent(liveWorker, { type: "item.started", item: { type: "command_execution", command: "node check.mjs" } });
+  assert.deepEqual(Array.from((await handlers.get("app_get_timeline")({ thread_id: liveTask.local_id })).structuredContent.live_tail), ["starting worker", "$ node check.mjs"]);
+  liveWorker.child.stdout.write('{"type":"thread.started","thread_');
+  liveWorker.child.stdout.write('id":"live-thread"}\n');
+  assert.equal(vm.runInContext(`liveLogBuffers.has(${JSON.stringify(liveTask.local_id)})`, context), false);
+  let liveTimeline = (await handlers.get("app_get_timeline")({ thread_id: "live-thread" })).structuredContent;
+  assert.deepEqual(Array.from(liveTimeline.live_tail), ["starting worker", "$ node check.mjs"], "logs migrate when the thread binds");
+  for (let i = 0; i < 40; i++) liveWorker.child.stderr.write(`line-${i}\n`);
+  assert.equal(vm.runInContext('liveLogBuffers.get("live-thread").length', context), 30);
+  liveTimeline = (await handlers.get("app_get_timeline")({ thread_id: "live-thread" })).structuredContent;
+  assert.equal(liveTimeline.live_tail.length, 20);
+  assert.equal(liveTimeline.live_tail[0], "line-20");
+  emitEvent(liveWorker, { type: "item.completed", item: { type: "command_execution", command: "node check.mjs", aggregated_output: Array.from({ length: 10 }, (_, i) => `output-${i}`).join("\n") } });
+  emitEvent(liveWorker, { type: "item.completed", item: { type: "file_change", changes: [{ kind: "update", path: "x.py" }] } });
+  emitEvent(liveWorker, { type: "item.completed", item: { type: "agent_message", text: "**完成**验证" } });
+  const tail = Array.from((await handlers.get("app_get_timeline")({ thread_id: "live-thread" })).structuredContent.live_tail);
+  assert.deepEqual(tail.slice(-9), ["$ node check.mjs", ...Array.from({ length: 6 }, (_, i) => `output-${i + 4}`), "update x.py", "完成验证"]);
+  liveWorker.child.stderr.write("final stderr");
+  liveWorker.child.emit("close", 0, null);
+  assert.equal((await handlers.get("app_get_timeline")({ thread_id: "live-thread" })).structuredContent.live_tail.length, 0, "finished tasks hide retained log buffers");
+  assert.equal(vm.runInContext('liveLogBuffers.get("live-thread").at(-1)', context), "final stderr");
+  cleanupTimers.at(-1)();
+  assert.equal(vm.runInContext('liveLogBuffers.has("live-thread")', context), false, "close schedules buffer cleanup after 60 seconds");
+  const explicitScope = (await handlers.get("app_spawn_task")({ cwd, message: "只允许修改 `ignored.py`", allowed_files: ["explicit.py"] })).structuredContent;
+  assert.deepEqual(JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.local_id === explicitScope.local_id).allowed_files, ["explicit.py"]);
+  assert.ok(spawned.at(-1).args.at(-1).includes("- explicit.py"));
+  spawned.at(-1).child.emit("close", 0, null);
+  for (const [message, expectedFiles] of [
+    ["只允许修改 src/a.ts", ["src/a.ts"]],
+    ["只允许修改以下文件：src/a.ts, tests/a.test.ts", ["src/a.ts", "tests/a.test.ts"]],
+    ["allowed_files: src/a.ts\ntests/a.test.ts\n\n完成", ["src/a.ts", "tests/a.test.ts"]],
+    ["只允许修改 `src/a.ts`, tests/a.test.ts", ["src/a.ts", "tests/a.test.ts"]],
+  ]) {
+    const task = (await handlers.get("app_spawn_task")({ cwd, message })).structuredContent;
+    assert.deepEqual(JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((row) => row.local_id === task.local_id).allowed_files, expectedFiles, message);
+    spawned.at(-1).child.emit("close", 0, null);
+  }
+
+  const arenaA = path.join(temp, "arena-a"), arenaB = path.join(temp, "arena-b");
+  execFileSync("git", ["-C", cwd, "worktree", "add", "-qb", "arena-a", arenaA]);
+  execFileSync("git", ["-C", cwd, "worktree", "add", "-qb", "arena-b", arenaB]);
+  arenaFixture = { repo: cwd, base_branch: execFileSync("git", ["-C", cwd, "branch", "--show-current"], { encoding: "utf8" }).trim(),
+    base_sha: execFileSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+    worktree_a: arenaA, branch_a: "arena-a", worktree_b: arenaB, branch_b: "arena-b" };
+  for (const name of ["app_arena_spawn", "app_list_arenas", "app_arena_resolve"]) assert.deepEqual(Array.from(toolConfigs.get(name)._meta.ui.visibility), ["app"]);
+  const arena = (await handlers.get("app_arena_spawn")({ cwd, prompt: "完成缓存", title: "缓存擂台", role_a: "dev", role_b: "test", model_a: "model-a", model_b: "model-b", note_a: "关注性能", note_b: "关注测试" })).structuredContent;
+  assert.match(arena.arena_id, /^arena-[a-z0-9]+$/);
+  assert.equal(arena.status, "running");
+  assert.deepEqual(arenaCalls[0], ["arena-prep", "--cwd", cwd, "--arena-id", arena.arena_id, "--json"]);
+  const [workerA, workerB] = spawned.slice(-2);
+  assert.notEqual(arena.candidates[0].local_id, arena.candidates[1].local_id, "concurrent launches need distinct local IDs");
+  for (const [side, worker, worktree, model, note] of [["A", workerA, arenaA, "model-a", "关注性能"], ["B", workerB, arenaB, "model-b", "关注测试"]]) {
+    assert.equal(worker.options.cwd, worktree);
+    assert.equal(worker.args[worker.args.indexOf("-m") + 1], model);
+    assert.ok(worker.args.at(-1).includes(`${side} 路`));
+    assert.ok(worker.args.at(-1).includes(note));
+    const task = JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.arena_id === arena.arena_id && task.arena_side === side);
+    assert.ok(task);
+    emitEvent(worker, { type: "thread.started", thread_id: `arena-${side}` });
+  }
+  const arenaFile = path.join(sessions, "rollout-arena-a.jsonl");
+  fs.writeFileSync(arenaFile, [
+    { type: "session_meta", payload: { id: "arena-A", cwd: arenaA, originator: "codex_exec" } },
+    { type: "event_msg", payload: { type: "task_started", started_at: 9876 } }, ...failures,
+    { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "A 路进展" }] } },
+    writeCall("exec_command", { cmd: "node verify.mjs" }),
+  ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+  fs.appendFileSync(path.join(arenaA, "tracked.txt"), "a-added\n");
+  execFileSync("git", ["-C", arenaA, "add", "."]);
+  execFileSync("git", ["-C", arenaA, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate A"]);
+  fs.writeFileSync(path.join(arenaA, "new.txt"), "one\ntwo\n");
+  fs.symlinkSync(path.join(temp, "missing-target"), path.join(arenaA, "broken-link"));
+  fs.symlinkSync(cwd, path.join(arenaA, "directory-link"), "dir");
+  fs.writeFileSync(path.join(arenaB, "tracked.txt"), "");
+  const listArenas = async () => (await handlers.get("app_list_arenas")()).structuredContent.arenas;
+  const arenasFile = path.join(temp, "data", "arenas.json");
+  let updatedArena = (await listArenas())[0];
+  let candidateA = updatedArena.candidates[0];
+  assert.equal(candidateA.thread_id, "arena-A");
+  assert.equal(candidateA.status, "running");
+  assert.equal(candidateA.turn_started_at, 9876);
+  assert.equal(candidateA.active_step, "运行 node verify.mjs");
+  assert.equal(candidateA.guard_alert.kind, "doom_loop");
+  assert.equal(candidateA.last_reply_preview, "A 路进展");
+  assert.equal(typeof candidateA.idle_seconds, "number");
+  assert.deepEqual([candidateA.changed_count, candidateA.added, candidateA.deleted], [2, 3, 0], "arena totals include committed changes and untracked files");
+  assert.deepEqual([updatedArena.candidates[1].changed_count, updatedArena.candidates[1].added, updatedArena.candidates[1].deleted], [1, 0, 1]);
+  reads = rolloutReads;
+  await listArenas();
+  assert.equal(rolloutReads, reads, "arena refresh reuses rollout summaries");
+  assert.equal(candidateA.stats_error, undefined, "untracked broken and directory symlinks are skipped");
+  fs.renameSync(arenaB, `${arenaB}-away`);
+  const isolatedStats = (await listArenas())[0];
+  assert.ok(isolatedStats.candidates[1].stats_error, "a failed lane records its Git error");
+  assert.equal(isolatedStats.candidates[0].added, 3, "one failed lane does not hide the other lane's stats");
+  fs.renameSync(`${arenaB}-away`, arenaB);
+  const resolveArena = handlers.get("app_arena_resolve");
+  const ctlBeforeReject = arenaCalls.length;
+  for (const action of ["adopt_a", "adopt_b", "discard"]) await assert.rejects(resolveArena({ arena_id: arena.arena_id, action }), /先停止/);
+  assert.equal(arenaCalls.length, ctlBeforeReject, "live candidates block Git mutations");
+  now += 2000;
+  workerA.child.emit("close", 0, null);
+  assert.equal((await listArenas())[0].status, "running", "one live lane keeps arena running");
+  workerB.child.emit("close", 1, null);
+  updatedArena = (await listArenas())[0];
+  assert.equal(updatedArena.status, "ready");
+  assert.deepEqual(Array.from(updatedArena.candidates, (candidate) => candidate.status), ["idle", "failed"]);
+  assert.equal(JSON.parse(fs.readFileSync(arenasFile, "utf8"))[0].status, "ready", "ready status persists atomically");
+  arenaMergeConflict = true;
+  const conflict = (await resolveArena({ arena_id: arena.arena_id, action: "adopt_a" })).structuredContent;
+  assert.equal(conflict.status, "conflict");
+  assert.deepEqual(Array.from(conflict.conflicts), ["tracked.txt"]);
+  assert.equal(JSON.parse(fs.readFileSync(arenasFile, "utf8"))[0].status, "ready", "merge conflicts preserve arena candidates");
+  arenaMergeConflict = false;
+  let resumeStats, enteredStats;
+  const statsEntered = new Promise((resolve) => { enteredStats = resolve; });
+  statsHook = async () => { enteredStats(); await new Promise((resolve) => { resumeStats = resolve; }); };
+  const overlappingPoll = listArenas();
+  await statsEntered;
+  const adopted = (await resolveArena({ arena_id: arena.arena_id, action: "adopt_b" })).structuredContent;
+  assert.equal(adopted.status, "merged");
+  assert.equal(adopted.winner_side, "B");
+  assert.deepEqual(arenaCalls.at(-1), ["arena-merge", "--repo", cwd, "--worktree", arenaB, "--branch", "arena-b", "--expected-branch", arena.base_branch, "--cleanup-worktree", arenaA, "--cleanup-branch", "arena-a", "--json"]);
+  const resolvedSnapshot = fs.readFileSync(arenasFile, "utf8");
+  resumeStats();
+  assert.equal((await overlappingPoll)[0].status, "merged", "a poll finishing after resolve must return the latest terminal arena");
+  assert.equal(fs.readFileSync(arenasFile, "utf8"), resolvedSnapshot, "polling never overwrites the resolved arena with its stale snapshot");
+  // Removing the paths ensures resolved arenas never try to refresh their Git stats.
+  execFileSync("git", ["-C", cwd, "worktree", "remove", "--force", arenaA]);
+  execFileSync("git", ["-C", cwd, "worktree", "remove", "--force", arenaB]);
+  assert.equal((await listArenas())[0].candidates[0].added, 3);
+  await assert.rejects(resolveArena({ arena_id: arena.arena_id, action: "discard" }), /already merged/);
+  const discardFixture = JSON.parse(fs.readFileSync(arenasFile, "utf8"));
+  discardFixture.push({ ...discardFixture[0], arena_id: "arena-discard", status: "ready", winner_side: undefined });
+  fs.writeFileSync(arenasFile, JSON.stringify(discardFixture));
+  assert.equal((await resolveArena({ arena_id: "arena-discard", action: "discard" })).structuredContent.status, "discarded");
+  assert.deepEqual(arenaCalls.at(-1), ["arena-discard", "--repo", cwd, "--worktree", arenaA, "--worktree", arenaB, "--branch", "arena-a", "--branch", "arena-b", "--json"]);
+  assert.equal((await listArenas())[1].status, "discarded");
+  // A candidate archived after its worker exits still contributes its actual terminal state.
+  const archivedArenaFile = path.join(archiveDir, "rollout-arena-archived.jsonl");
+  fs.writeFileSync(archivedArenaFile, [
+    { type: "session_meta", payload: { id: "arena-archived", cwd } },
+    { type: "event_msg", payload: { type: "turn_aborted" } },
+  ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+  const archiveArena = { ...adopted, arena_id: "arena-archived-status", status: "running", candidates: [
+    { side: "A", thread_id: "arena-archived", worktree_path: cwd, status: "unknown" },
+    { side: "B", thread_id: "arena-failed-no-rollout", worktree_path: cwd, status: "unknown" },
+  ] };
+  vm.runInContext('upsertTrackedTask({thread_id:"arena-failed-no-rollout",status:"failed",error:"launch failed"})', context);
+  fs.writeFileSync(arenasFile, JSON.stringify([...JSON.parse(fs.readFileSync(arenasFile, "utf8")), archiveArena]));
+  const archivedArena = (await listArenas()).find((entry) => entry.arena_id === archiveArena.arena_id);
+  assert.deepEqual(Array.from(archivedArena.candidates, (candidate) => candidate.status), ["aborted", "failed"]);
+  assert.equal(archivedArena.candidates[0].archived, true);
+  assert.equal(archivedArena.candidates[1].error, "launch failed");
+  assert.equal(archivedArena.status, "ready");
+
+  const initA = path.join(temp, "init-a");
+  fs.mkdirSync(initA);
+  arenaFixture = { ...arenaFixture, worktree_a: initA, worktree_b: path.join(temp, "init-missing") };
+  now++;
+  const workersBeforeFailure = spawned.length;
+  await assert.rejects(handlers.get("app_arena_spawn")({ cwd, prompt: "init failure" }), /Directory does not exist/);
+  assert.equal(spawned.length, workersBeforeFailure + 1);
+  assert.equal(spawned.at(-1).child.lastSignal, "SIGTERM", "the first lane is stopped before cleanup after a second-lane failure");
+  assert.equal(arenaCalls.at(-1)[0], "arena-discard");
+  assert.ok(arenaCalls.at(-1).includes(initA));
+  assert.ok(arenaCalls.at(-1).includes(arenaFixture.worktree_b));
+  assert.ok(!JSON.parse(fs.readFileSync(arenasFile, "utf8")).some((entry) => entry.prompt === "init failure"));
+  assert.ok(!fs.readdirSync(path.join(temp, "data")).some((file) => file.endsWith(".tmp")), "atomic saves leave no temporary files");
+  fs.unlinkSync(arenaFile);
+
+  fs.unlinkSync(file);
+  assert.ok(!(await list()).structuredContent.tasks.some((t) => t.thread_id === "active"));
+  assert.equal(vm.runInContext(`threadTimelineCache.has(${JSON.stringify(file)})`, context), false);
+  fs.appendFileSync(path.join(sessions, "rollout-idle-0.jsonl"), JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 0 } } } }) + "\n");
+  const noTokens = (await list()).structuredContent.metrics;
+  assert.equal(noTokens.total_input_tokens, 0);
+  assert.equal(noTokens.cache_hit_rate, null);
+  console.log(`Checks passed: cold ${coldMs.toFixed(2)} ms, warm ${warmMs.toFixed(2)} ms, 175 files; global metrics, retention/terminal states, Guard parsing, managed resumes, live logs/stops, arena races/symlinks/cleanup, archived details, handoff and preferences verified.`);
+} finally {
+  fs.rmSync(temp, { recursive: true, force: true });
+}
