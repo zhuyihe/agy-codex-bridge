@@ -19,6 +19,7 @@ const home = path.join(temp, "home");
 const sessions = path.join(home, "sessions", "2026", "11", "29");
 const cwd = path.join(temp, "repo");
 const python = process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3");
+const pyEnv = { ...process.env, PYTHONIOENCODING: "utf-8" };
 const realExec = promisify(execFile);
 const handlers = new Map();
 const toolConfigs = new Map();
@@ -171,7 +172,7 @@ try {
     clearTimeout,
   });
   const sourcePath = path.join(root, "mcp-app", "server.mjs");
-  const source = fs.readFileSync(sourcePath, "utf8").replace(/^import .*;\n/gm, "")
+  const source = fs.readFileSync(sourcePath, "utf8").replace(/^import .*;\r?\n/gm, "")
     .replace("fileURLToPath(import.meta.url)", JSON.stringify(sourcePath)).replace("await server.connect(transport);", "");
   vm.runInContext(source, context, { filename: sourcePath });
   const list = () => handlers.get("app_list_tasks")({ limit: 150 });
@@ -259,7 +260,7 @@ try {
   fs.writeFileSync(trackedFile, "[]");
 
   const code = `import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; codex_ctl.time.time=lambda: float(sys.argv[3]); print(json.dumps(codex_ctl.summarize_rollout(sys.argv[2], {'active':'缓存任务'}),ensure_ascii=False))`;
-  const expected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), file, String(now / 1000)], { encoding: "utf8" }));
+  const expected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), file, String(now / 1000)], { encoding: "utf8", env: pyEnv }));
   const actual = first.tasks.find((t) => t.thread_id === "active");
   assert.equal(actual.turn_started_at, records[2].payload.started_at);
   assert.equal(actual.active_step, "修改 x.py");
@@ -273,7 +274,7 @@ try {
     assert.deepEqual(JSON.parse(JSON.stringify(actual[key])), value, `Python summary parity: ${key}`);
   }
   const ratios = [[1225, 10000], [105, 10000], [15, 10000], [225, 10000], [78000, 475000]];
-  const rounded = JSON.parse(execFileSync(python, ["-c", "import json,sys; print(json.dumps([round(a*100/b,1) for a,b in json.loads(sys.argv[1])]))", JSON.stringify(ratios)], { encoding: "utf8" }));
+  const rounded = JSON.parse(execFileSync(python, ["-c", "import json,sys; print(json.dumps([round(a*100/b,1) for a,b in json.loads(sys.argv[1])]))", JSON.stringify(ratios)], { encoding: "utf8", env: pyEnv }));
   for (let i = 0; i < ratios.length; i++) {
     const [used, window] = ratios[i];
     assert.equal(vm.runInContext(`contextUsage({info:{last_token_usage:{input_tokens:${used}},model_context_window:${window}}},{}).percent`, context), rounded[i]);
@@ -369,7 +370,7 @@ try {
   const guardParity = JSON.parse(execFileSync(python, ["-c",
     "import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; print(json.dumps([codex_ctl.detect_shadow_guard(events,scope) for events,scope in json.loads(sys.argv[2])],ensure_ascii=False))",
     path.join(root, "skills", "agy-codex-bridge", "scripts"), JSON.stringify([[guardEvents, {}], [[records[0], records[2], records[4]], { role: "review", cwd }]]),
-  ], { encoding: "utf8" }));
+  ], { encoding: "utf8", env: pyEnv }));
   assert.deepEqual(summarize(guardEvents).guard_alert, guardParity[0], "Doom Loop matches Python guard");
   assert.deepEqual(summarize([scopeMeta({ role: "review" }), records[2], records[4]]).guard_alert, guardParity[1], "patch scope matches Python guard");
 
@@ -445,7 +446,7 @@ try {
     { type: "response_item", payload: { type: "function_call_output", output: "x".repeat(70000) } },
     { type: "event_msg", payload: { type: "task_complete", last_agent_message: "large done" } },
   ].map((r) => JSON.stringify(r)).join("\n") + "\n");
-  const largeExpected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), largeFile, String(now / 1000)], { encoding: "utf8" }));
+  const largeExpected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), largeFile, String(now / 1000)], { encoding: "utf8", env: pyEnv }));
   const large = (await list()).structuredContent.tasks.find((t) => t.thread_id === "large");
   for (const [key, value] of Object.entries(largeExpected)) {
     if (["turn_started_at", "active_step", "token_stats"].includes(key)) continue;
@@ -1013,7 +1014,7 @@ try {
     const { tasks } = (await handlers.get("app_list_tasks")({ query: "model-check" })).structuredContent;
     const modelList = tasks.find((task) => task.thread_id === "model-check");
     const modelDetail = (await handlers.get("app_get_timeline")({ thread_id: "model-check" })).structuredContent;
-    const pythonSummary = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), modelRollout, String(now / 1000)], { encoding: "utf8" }));
+    const pythonSummary = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), modelRollout, String(now / 1000)], { encoding: "utf8", env: pyEnv }));
     for (const task of [modelList, modelDetail, pythonSummary]) {
       assert.deepEqual([task.model, task.effort, task.originator_kind], [model, effort, "desktop"]);
     }
