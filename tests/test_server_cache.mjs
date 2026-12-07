@@ -1,4 +1,4 @@
-// Run with: node tests/test_server_cache.mjs. Uses only Node built-ins; cleans its fixtures.
+// Run with: node tests/test_server_cache.mjs. Uses the server's Zod dependency and cleans its fixtures.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,8 +10,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { createRequire } from "node:module";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const { z } = createRequire(new URL("../mcp-app/package.json", import.meta.url))("zod");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cache-check-"));
 const home = path.join(temp, "home");
 const sessions = path.join(home, "sessions", "2026", "11", "29");
@@ -29,11 +31,20 @@ const arenaCalls = [];
 const cleanupTimers = [];
 let arenaFixture;
 let arenaMergeConflict = false;
+let arenaMergeCleanupPartial = false;
 let unarchiveError = false;
 let queueOutput = "queued";
 let statsHook;
-let rolloutReads = 0, indexReads = 0;
+let rolloutReads = 0, rolloutBytes = 0, indexReads = 0, gitReads = 0;
+let writeSummaryCache;
 let now = Date.now();
+
+function writeFixtureCommit(dir, message, parent = []) {
+  const tree = execFileSync("git", ["-C", dir, "write-tree"], { encoding: "utf8" }).trim();
+  const commit = execFileSync("git", ["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+    "commit-tree", tree, ...parent, "-m", message], { encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", dir, "update-ref", "HEAD", commit]);
+}
 
 try {
   fs.mkdirSync(sessions, { recursive: true });
@@ -41,7 +52,7 @@ try {
   execFileSync("git", ["-C", cwd, "init", "-q"]);
   fs.writeFileSync(path.join(cwd, "tracked.txt"), "initial\n");
   execFileSync("git", ["-C", cwd, "add", "."]);
-  execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "initial"]);
+  writeFixtureCommit(cwd, "initial");
   const file = path.join(sessions, "rollout-active.jsonl");
   const index = path.join(home, "session_index.jsonl");
   const records = [
@@ -70,29 +81,44 @@ try {
     ...fs,
     openSync(file, ...args) { const fd = fs.openSync(file, ...args); fds.set(fd, String(file)); return fd; },
     closeSync(fd) { fds.delete(fd); return fs.closeSync(fd); },
-    readSync(fd, ...args) { if (fds.get(fd)?.includes("rollout-")) rolloutReads++; return fs.readSync(fd, ...args); },
+    readSync(fd, ...args) {
+      const count = fs.readSync(fd, ...args);
+      if (fds.get(fd)?.includes("rollout-")) { rolloutReads++; rolloutBytes += count; }
+      return count;
+    },
     readFileSync(file, ...args) { if (String(file).endsWith("session_index.jsonl")) indexReads++; return fs.readFileSync(file, ...args); },
   };
-  let schema;
-  schema = new Proxy(() => schema, { get: () => schema });
+  let pauseIndex = true;
+  const indexCallbacks = [];
   const context = vm.createContext({
     fs: instrumentedFs, os, path, fileURLToPath, pathToFileURL, Buffer,
+    performance: { now: () => pauseIndex ? rolloutReads : performance.now() },
     Date: class extends Date { static now() { return now; } },
     process: { ...process, argv: [process.execPath, "server", `--data_dir=${temp}/data`], env: { ...process.env, CODEX_HOME: home } },
-    z: schema,
+    z,
     execFile(binary, args, options, callback) { notifications.push({ binary, args, options }); callback(new Error("notifications unavailable")); },
     spawn(binary, args, options) {
       const child = new EventEmitter();
-      Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null });
+      const stdinChunks = [];
+      const stdin = new PassThrough();
+      stdin.on("data", (chunk) => stdinChunks.push(Buffer.from(chunk)));
+      Object.assign(child, { stdin, stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null });
       child.kill = (signal) => {
         child.lastSignal = signal;
         if (signal === "SIGTERM") queueMicrotask(() => child.emit("close", null, signal));
         return true;
       };
-      spawned.push({ binary, args, options, child });
+      spawned.push({
+        binary,
+        args,
+        options,
+        child,
+        get stdinText() { return Buffer.concat(stdinChunks).toString("utf8"); },
+      });
       return child;
     },
     promisify: () => async (binary, args, options) => {
+      if (binary === "git") gitReads++;
       if (args.includes("queue")) {
         codexCalls.push({ binary, args, options });
         return { stdout: queueOutput, stderr: "" };
@@ -107,22 +133,38 @@ try {
         if (unarchiveError) throw new Error("unarchive failed");
         return { stdout: "", stderr: "" };
       }
-      if (args[0]?.endsWith("codex_ctl.py")) {
-        pythonCalls.push(args[1]);
-        if (args[1].startsWith("arena-")) {
-          arenaCalls.push(Array.from(args.slice(1)));
-          if (args[1] === "arena-prep") return { stdout: JSON.stringify(arenaFixture) };
-          if (args[1] === "arena-merge" && arenaMergeConflict) {
+      const ctlIdx = args.findIndex((arg) => typeof arg === "string" && arg.endsWith("codex_ctl.py"));
+      if (ctlIdx >= 0) {
+        pythonCalls.push(args[ctlIdx + 1]);
+        if (args[ctlIdx + 1]?.startsWith("arena-")) {
+          arenaCalls.push(Array.from(args.slice(ctlIdx + 1)));
+          if (args[ctlIdx + 1] === "arena-prep") return { stdout: JSON.stringify(arenaFixture) };
+          if (args[ctlIdx + 1] === "arena-merge" && arenaMergeConflict) {
             throw Object.assign(new Error("merge conflict"), { code: 2, stdout: JSON.stringify({ status: "conflict", conflicts: ["tracked.txt"] }) });
           }
-          return { stdout: JSON.stringify({ status: args[1] === "arena-merge" ? "merged" : "discarded" }) };
+          if (args[ctlIdx + 1] === "arena-merge" && arenaMergeCleanupPartial) {
+            return { stdout: JSON.stringify({ status: "merged", merged_branch: "arena-b", cleaned: false, cleanup_errors: ["worktree busy"], remaining_worktrees: [arenaFixture.worktree_a], remaining_branches: [arenaFixture.branch_a] }) };
+          }
+          return { stdout: JSON.stringify({ status: args[ctlIdx + 1] === "arena-merge" ? "merged" : "discarded", cleaned: true }) };
         }
       }
       return realExec(binary, args, { ...options, env: { ...process.env, CODEX_HOME: home } });
     },
-    McpServer: class { registerResource() {} registerTool(name, config, handler) { handlers.set(name, handler); toolConfigs.set(name, config); } },
+    McpServer: class {
+      registerResource() {}
+      registerTool(name, config, handler) {
+        const input = z.object(config.inputSchema);
+        handlers.set(name, async (args = {}) => handler(input.parse(args)));
+        toolConfigs.set(name, config);
+      }
+    },
     StdioServerTransport: class {},
+    setImmediate(callback) {
+      if (pauseIndex) indexCallbacks.push(callback);
+      else setImmediate(callback);
+    },
     setTimeout(callback, ms) {
+      if (ms === 300) { writeSummaryCache = callback; return { unref() {} }; }
       if (ms === 60000) { cleanupTimers.push(callback); return { unref() {} }; }
       return setTimeout(callback, ms);
     },
@@ -133,9 +175,51 @@ try {
     .replace("fileURLToPath(import.meta.url)", JSON.stringify(sourcePath)).replace("await server.connect(transport);", "");
   vm.runInContext(source, context, { filename: sourcePath });
   const list = () => handlers.get("app_list_tasks")({ limit: 150 });
+  const openBoard = handlers.get("open_codex_board");
   const start = performance.now();
+  const coldOpen = await openBoard({ cwd, focus_thread: "active" });
+  const boot = coldOpen.structuredContent;
+  assert.equal(coldOpen.content[0].text, "Codex Tasks board opening (indexing local sessions in background)...");
+  assert.equal(boot.boot_loading, true);
+  assert.equal(boot.metrics, null);
+  assert.equal(boot.tasks.length, 0);
+  assert.equal(boot.projects.length, 0);
+  assert.equal(boot.default_cwd, cwd);
+  assert.equal(boot.focus_thread, "active");
+  assert.ok(boot.model_catalog);
+  assert.equal(boot.prefs.locale_override, "auto");
+  assert.equal((await openBoard()).structuredContent.boot_loading, true);
+  assert.equal(indexCallbacks.length, 1, "parallel opens schedule only one prewarm");
+  assert.equal(rolloutReads, 0, "the board responds before any rollout is read");
+  assert.ok(!pythonCalls.includes("doctor"));
+
   // Even a cold one-row query must index metrics for every rollout, beyond the UI cap.
-  const coldFiltered = (await handlers.get("app_list_tasks")({ query: "缓存任务", limit: 1 })).structuredContent;
+  let gitStarted, releaseGit;
+  const gitStart = new Promise((resolve) => { gitStarted = resolve; });
+  const gitGate = new Promise((resolve) => { releaseGit = resolve; });
+  statsHook = () => { gitStarted(); return gitGate; };
+  const filteredRequest = handlers.get("app_list_tasks")({ query: "缓存任务", limit: 1 });
+  const emptyRequest = handlers.get("app_list_tasks")({ query: "does-not-match-any-task" });
+  const focusRequest = handlers.get("app_get_timeline")({ thread_id: boot.focus_thread });
+  assert.equal(rolloutReads, 0, "the focused timeline joins prewarm rather than scanning synchronously");
+  assert.ok(!pythonCalls.includes("timeline"));
+  indexCallbacks.shift()();
+  await Promise.resolve();
+  assert.equal(vm.runInContext("threadSummaryCache.size", context), 4, "cold indexing yields when the first 4 ms slice is exhausted");
+  assert.equal(indexCallbacks.length, 1, "a list request joins the initial scan");
+  pauseIndex = false;
+  setImmediate(indexCallbacks.shift());
+  await gitStart;
+  await vm.runInContext("resolvePythonCommand()", context);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(pythonCalls.includes("timeline"), "Python starts while Git statistics are still pending");
+  releaseGit();
+  const [filteredResult, emptyResult, focusResult] = await Promise.all([filteredRequest, emptyRequest, focusRequest]);
+  const coldFiltered = filteredResult.structuredContent;
+  assert.equal(focusResult.structuredContent.thread_id, "active");
+  assert.equal(emptyResult.structuredContent.tasks.length, 0);
+  assert.ok(!pythonCalls.includes("doctor"), "an empty list during startup does not launch doctor");
+  assert.equal(coldFiltered.tasks.length, 1);
   assert.equal(coldFiltered.metrics.total_threads, 175);
   assert.equal(coldFiltered.metrics.total_input_tokens, 2000);
   const first = (await list()).structuredContent;
@@ -152,7 +236,13 @@ try {
   assert.equal(indexReads, 1, "unchanged session index must reuse its Map");
   assert.ok(!pythonCalls.includes("threads"), "list must not start Python");
   assert.deepEqual((await handlers.get("app_list_tasks")({ query: "缓存任务", limit: 1 })).structuredContent.metrics, first.metrics, "global metrics ignore display filters");
-  assert.deepEqual((await handlers.get("open_codex_board")()).structuredContent.metrics, first.metrics);
+  const warmOpen = (await openBoard()).structuredContent;
+  assert.equal(warmOpen.boot_loading, undefined);
+  assert.equal(warmOpen.tasks.length, first.tasks.length);
+  assert.deepEqual(warmOpen.metrics, first.metrics);
+  const emptyOpen = (await openBoard({ cwd: path.join(temp, "other-workspace") })).structuredContent;
+  assert.equal(emptyOpen.tasks.length, 0);
+  assert.ok(!pythonCalls.includes("doctor"), "opening a warm but empty board skips doctor");
   assert.equal(rolloutReads, coldReads, "metrics must not add rollout reads");
   await handlers.get("app_get_timeline")({ thread_id: "idle-0" });
   assert.deepEqual((await list()).structuredContent.metrics, coldFiltered.metrics, "point queries cannot gradually increase global metrics");
@@ -169,7 +259,7 @@ try {
   fs.writeFileSync(trackedFile, "[]");
 
   const code = `import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; codex_ctl.time.time=lambda: float(sys.argv[3]); print(json.dumps(codex_ctl.summarize_rollout(sys.argv[2], {'active':'缓存任务'}),ensure_ascii=False))`;
-  const expected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "codex-bridge", "scripts"), file, String(now / 1000)], { encoding: "utf8" }));
+  const expected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), file, String(now / 1000)], { encoding: "utf8" }));
   const actual = first.tasks.find((t) => t.thread_id === "active");
   assert.equal(actual.turn_started_at, records[2].payload.started_at);
   assert.equal(actual.active_step, "修改 x.py");
@@ -190,8 +280,14 @@ try {
   }
 
   const summarize = (events) => {
-    const text = events.map((event) => JSON.stringify(event)).join("\n");
-    return JSON.parse(JSON.stringify(vm.runInContext(`summarizeRolloutContent(${JSON.stringify(text)}, ${JSON.stringify(text)}, "fixture", {size:1,mtimeMs:${now}})`, context)));
+    return JSON.parse(JSON.stringify(vm.runInContext(`(() => {
+      const events = ${JSON.stringify(events)};
+      const meta = events[0].payload;
+      const guard = newShadowGuard(meta);
+      for (const event of events) updateShadowGuard(guard, event);
+      return { ...summarizeRolloutContent(meta, firstUserTitle(events), events, "fixture", {size:1,mtimeMs:${now}}),
+        guard_alert: shadowGuardAlert(guard) };
+    })()`, context)));
   };
   const stepEvents = [...records,
     { type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "cat README.md" }) } },
@@ -272,7 +368,7 @@ try {
   assert.equal(summarize([scoped, records[4], records[2]]).guard_alert, null, "new turn clears scope violations");
   const guardParity = JSON.parse(execFileSync(python, ["-c",
     "import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; print(json.dumps([codex_ctl.detect_shadow_guard(events,scope) for events,scope in json.loads(sys.argv[2])],ensure_ascii=False))",
-    path.join(root, "skills", "codex-bridge", "scripts"), JSON.stringify([[guardEvents, {}], [[records[0], records[2], records[4]], { role: "review", cwd }]]),
+    path.join(root, "skills", "agy-codex-bridge", "scripts"), JSON.stringify([[guardEvents, {}], [[records[0], records[2], records[4]], { role: "review", cwd }]]),
   ], { encoding: "utf8" }));
   assert.deepEqual(summarize(guardEvents).guard_alert, guardParity[0], "Doom Loop matches Python guard");
   assert.deepEqual(summarize([scopeMeta({ role: "review" }), records[2], records[4]]).guard_alert, guardParity[1], "patch scope matches Python guard");
@@ -301,10 +397,20 @@ try {
   const parsed = pythonCalls.filter((cmd) => cmd === "timeline").length;
   reads = rolloutReads;
   fs.appendFileSync(path.join(cwd, "tracked.txt"), "added\n");
+  const newFile = path.join(cwd, "untracked.txt");
+  fs.writeFileSync(newFile, "untracked\n");
+  const gitBefore = gitReads;
+  assert.ok(!(await timeline()).structuredContent.changed_files.some((task) => task.rel === "untracked.txt"));
+  assert.equal(gitReads, gitBefore, "rapid timeline requests reuse the same Git results");
+  now += 2501;
   const changed = (await timeline()).structuredContent;
   assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed, "timeline cache must avoid Python parsing");
   assert.equal(rolloutReads, reads);
-  assert.equal(changed.changed_files.find((f) => f.rel === "tracked.txt").added, 1, "Git data stays fresh on a timeline cache hit");
+  const trackedChange = changed.changed_files.find((f) => f.rel === "tracked.txt");
+  assert.deepEqual([trackedChange.added, trackedChange.deleted], [1, 0], "Git data stays fresh on a timeline cache hit");
+  const untrackedChange = changed.changed_files.find((f) => f.rel === "untracked.txt");
+  assert.deepEqual([untrackedChange.added, untrackedChange.deleted], [null, null]);
+  fs.unlinkSync(newFile);
   await handlers.get("app_get_timeline")({ thread_id: "active", limit: 20 });
   await timeline();
   assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed + 1, "different limits retain independent cached timelines");
@@ -339,7 +445,7 @@ try {
     { type: "response_item", payload: { type: "function_call_output", output: "x".repeat(70000) } },
     { type: "event_msg", payload: { type: "task_complete", last_agent_message: "large done" } },
   ].map((r) => JSON.stringify(r)).join("\n") + "\n");
-  const largeExpected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "codex-bridge", "scripts"), largeFile, String(now / 1000)], { encoding: "utf8" }));
+  const largeExpected = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), largeFile, String(now / 1000)], { encoding: "utf8" }));
   const large = (await list()).structuredContent.tasks.find((t) => t.thread_id === "large");
   for (const [key, value] of Object.entries(largeExpected)) {
     if (["turn_started_at", "active_step", "token_stats"].includes(key)) continue;
@@ -387,7 +493,7 @@ try {
   fs.appendFileSync(archivedFile, JSON.stringify({ type: "event_msg", payload: { type: "task_started", started_at: 5678 } }) + "\n");
   const changedArchive = (await listArchived()).structuredContent.tasks.find((t) => t.thread_id === "archived-0");
   assert.equal(changedArchive.turn_started_at, 5678);
-  assert.equal(rolloutReads, reads + 2, "only changed archive gets its head/tail reread");
+  assert.equal(rolloutReads, reads + 1, "only the newly appended archive bytes are read");
   fs.unlinkSync(path.join(archiveDir, "rollout-archived-32.jsonl"));
   assert.equal((await listArchived()).structuredContent.total_count, 32);
   assert.equal(vm.runInContext('Array.from(threadSummaryCache.values()).some((e) => e.summary?.thread_id === "archived-32")', context), false);
@@ -474,7 +580,8 @@ try {
   assert.equal(launch.args[0], "exec"); assert.ok(!launch.args.includes("resume"));
   assert.equal(launch.args[launch.args.indexOf("-s") + 1], "workspace-write", "unchanged roles inherit the explicit sandbox");
   assert.equal(launch.args[launch.args.indexOf("-m") + 1], "custom-model");
-  const prompt = launch.args.at(-1);
+  assert.equal(launch.args.at(-1), "-");
+  const prompt = launch.stdinText;
   for (const text of ["前序会话背景与目标", "已完成结论", "当前改动文件", "用户补充要求", "recent task 2", "recent task 3", "conclusion 2", "conclusion 3", "tracked.txt", "只审查，不提交", "P0/P1"]) assert.ok(prompt.includes(text), text);
   for (const text of ["obsolete task", "conclusion 1", "internal commentary"]) assert.ok(!prompt.includes(text), text);
   const tasksFile = path.join(temp, "data", "tasks.json");
@@ -495,8 +602,9 @@ try {
   const resumeWorker = spawned.at(-1);
   assert.equal(resumed.mode, "exec_resume");
   assert.deepEqual(Array.from(resumeWorker.args.slice(0, 4)), ["exec", "resume", "-c", 'sandbox_mode="workspace-write"']);
-  assert.ok(resumeWorker.args.at(-1).includes("- tracked.txt"));
-  assert.ok(resumeWorker.args.at(-1).includes("P0/P1"));
+  assert.equal(resumeWorker.args.at(-1), "-");
+  assert.ok(resumeWorker.stdinText.includes("- tracked.txt"));
+  assert.ok(resumeWorker.stdinText.includes("P0/P1"));
   resumeWorker.child.stderr.write("resuming review\n");
   const resumedDetail = (await timeline()).structuredContent;
   assert.equal(resumedDetail.stoppable, true, "resumed processes are registered before emitting thread.started");
@@ -513,23 +621,79 @@ try {
   spawned.at(-1).child.emit("close", 1, null);
   assert.equal((await timeline()).structuredContent.status, "failed");
   assert.match((await timeline()).structuredContent.error, /code 1/);
+  // Latest observed rollout sandbox_policy must override stale meta.sandbox on both guidance resume and handoff.
+  const roFile = path.join(sessions, "rollout-ro-override.jsonl");
+  fs.writeFileSync(roFile, [
+    { type: "session_meta", payload: { id: "ro-override", cwd, originator: "codex_exec" } },
+    { type: "turn_context", payload: { model: "observed-model", effort: "high", sandbox_policy: { type: "read-only" } } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: "ro-t1", last_agent_message: "ok" } },
+  ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+  vm.runInContext('upsertTrackedTask({thread_id:"ro-override",role:"dev",sandbox:"workspace-write",status:"idle"})', context);
+  await guidance({ thread_id: "ro-override", message: "继续只读复核" });
+  assert.equal(spawned.at(-1).args[3], 'sandbox_mode="read-only"', "observed read-only rollout overrides stale meta.sandbox on guidance");
+  spawned.at(-1).child.emit("close", 0, null);
+  await handlers.get("app_handoff_task")({ thread_id: "ro-override" });
+  assert.equal(spawned.at(-1).args[spawned.at(-1).args.indexOf("-s") + 1], "read-only", "observed read-only rollout overrides stale meta.sandbox on handoff");
+  spawned.at(-1).child.emit("close", 0, null);
   vm.runInContext('upsertTrackedTask({thread_id:"active",status:"idle"})', context);
 
   const queueFile = path.join(sessions, "rollout-queue.jsonl");
+  const queueMeta = { type: "session_meta", payload: { id: "queue-thread", cwd, originator: "desktop" } };
   fs.writeFileSync(queueFile, [
-    { type: "session_meta", payload: { id: "queue-thread", cwd, originator: "desktop" } },
+    queueMeta,
+    { type: "turn_context", payload: { model: "observed-model" } },
     { type: "event_msg", payload: { type: "task_complete" } },
   ].map((event) => JSON.stringify(event)).join("\n") + "\n");
-  vm.runInContext('upsertTrackedTask({thread_id:"queue-thread",role:"review",allowed_files:["safe.txt"]})', context);
+  vm.runInContext('upsertTrackedTask({thread_id:"queue-thread",role:"review",allowed_files:["safe.txt"],model:"old-model",effort:"low"})', context);
+  const readQueueTask = () => JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.thread_id === "queue-thread");
   const beforeQueue = spawned.length;
-  assert.equal((await guidance({ thread_id: "queue-thread", message: "继续" })).structuredContent.mode, "queue");
+  const plainQueue = (await guidance({ thread_id: "queue-thread", message: "继续" })).structuredContent;
+  assert.equal(plainQueue.mode, "queue");
+  assert.equal(plainQueue.model_note_code, undefined);
+  assert.equal(plainQueue.override_applied, undefined);
+  const queued = (await guidance({ thread_id: "queue-thread", message: "继续", model: "ignored-model", effort: "high" })).structuredContent;
+  assert.equal(queued.mode, "queue");
+  assert.equal(queued.override_applied, false);
+  assert.ok(queued.model_note);
+  assert.equal(queued.model_note_code, "queued_override_not_applied");
+  assert.deepEqual([readQueueTask().model, readQueueTask().effort], ["old-model", "low"]);
   assert.equal(spawned.length, beforeQueue);
   assert.ok(codexCalls.at(-1).args.includes("--resume"));
   queueOutput = "Warning: no active session to resume";
-  assert.equal((await guidance({ thread_id: "queue-thread", message: "继续" })).structuredContent.mode, "exec_resume");
+  const resumedQueue = (await guidance({ thread_id: "queue-thread", message: "继续" })).structuredContent;
+  assert.equal(resumedQueue.mode, "exec_resume");
+  assert.equal(resumedQueue.override_applied, undefined);
+  assert.equal(resumedQueue.model_note_code, undefined);
   assert.equal(spawned.at(-1).args[3], 'sandbox_mode="read-only"');
-  assert.ok(spawned.at(-1).args.at(-1).includes("- safe.txt"));
+  assert.equal(spawned.at(-1).args.at(-1), "-");
+  assert.ok(spawned.at(-1).stdinText.includes("- safe.txt"));
+  assert.ok(!spawned.at(-1).args.includes("-m"));
+  assert.ok(!spawned.at(-1).args.some((arg) => arg.startsWith("model_reasoning_effort=")));
+  assert.deepEqual([readQueueTask().model, readQueueTask().effort], ["observed-model", null]);
   assert.equal(vm.runInContext('activeChildren.has("queue-thread")', context), true);
+  spawned.at(-1).child.emit("close", 0, null);
+  const override = (await guidance({ thread_id: "queue-thread", message: "继续", model: "resume-model", effort: "max" })).structuredContent;
+  assert.equal(override.override_applied, true);
+  assert.equal(spawned.at(-1).args[spawned.at(-1).args.indexOf("-m") + 1], "resume-model");
+  assert.ok(spawned.at(-1).args.includes('model_reasoning_effort="max"'));
+  assert.deepEqual([readQueueTask().model, readQueueTask().effort], ["resume-model", "max"]);
+  spawned.at(-1).child.emit("close", 0, null);
+
+  fs.writeFileSync(queueFile, JSON.stringify(queueMeta) + "\n");
+  vm.runInContext('upsertTrackedTask({thread_id:"queue-thread",model:null,effort:" HIGH "})', context);
+  await handlers.get("app_handoff_task")({ thread_id: "queue-thread" });
+  assert.ok(spawned.at(-1).args.includes('model_reasoning_effort="high"'), "valid historical effort is normalized before handoff");
+  spawned.at(-1).child.emit("close", 0, null);
+  const switchedHandoff = (await handlers.get("app_handoff_task")({ thread_id: "queue-thread", model: "new-model" })).structuredContent;
+  assert.equal(spawned.at(-1).args[spawned.at(-1).args.indexOf("-m") + 1], "new-model");
+  assert.ok(!spawned.at(-1).args.some((arg) => arg.startsWith("model_reasoning_effort=")));
+  const switchedTask = JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.local_id === switchedHandoff.local_id);
+  assert.equal(switchedTask.effort, undefined, "model-only handoff clears effort even when the previous model is unknown");
+  spawned.at(-1).child.emit("close", 0, null);
+  assert.equal((await guidance({ thread_id: "queue-thread", message: "继续", model: "new-model" })).structuredContent.mode, "exec_resume");
+  assert.equal(spawned.at(-1).args[spawned.at(-1).args.indexOf("-m") + 1], "new-model");
+  assert.ok(!spawned.at(-1).args.some((arg) => arg.startsWith("model_reasoning_effort=")));
+  assert.deepEqual([readQueueTask().model, readQueueTask().effort], ["new-model", null]);
   spawned.at(-1).child.emit("close", 0, null);
   queueOutput = "queued";
   fs.unlinkSync(queueFile);
@@ -537,7 +701,8 @@ try {
     now++;
     await handlers.get("app_spawn_task")({ cwd, message: "work", role, model: "free-model" });
     const task = spawned.at(-1);
-    assert.ok(task.args.at(-1).includes(instruction));
+    assert.equal(task.args.at(-1), "-");
+    assert.ok(task.stdinText.includes(instruction));
     assert.equal(task.args[task.args.indexOf("-m") + 1], "free-model");
     task.child.emit("close", 0, null);
   }
@@ -545,22 +710,35 @@ try {
   const guardFile = path.join(sessions, "rollout-guard-cache.jsonl");
   const guardId = "guard-cache";
   const guardFixture = [
-    { type: "session_meta", payload: { id: guardId, cwd, originator: "codex_exec" } }, records[2], records[4],
+    { type: "session_meta", payload: { id: guardId, cwd, originator: "codex_exec" } }, records[1], records[2],
+    { type: "turn_context", payload: { model: "old-model", effort: "low" } },
+    writeCall("write_file", { path: "old.py" }), ...failures,
+    { type: "response_item", payload: { type: "reasoning", summary: "x".repeat(4000000) } },
+    records[2], { type: "turn_context", payload: { model: "current-model", effort: "high" } }, records[4],
     ...failures.slice(0, 2),
     { type: "response_item", payload: { type: "reasoning", summary: "x".repeat(300000) } },
   ];
   fs.writeFileSync(guardFile, guardFixture.map((event) => JSON.stringify(event)).join("\n") + "\n");
-  vm.runInContext('upsertTrackedTask({thread_id:"guard-cache",role:"dev",allowed_files:["x.py"]})', context);
+  vm.runInContext('upsertTrackedTask({thread_id:"guard-cache",role:"dev",allowed_files:["other.py"]})', context);
   const guardList = async () => (await handlers.get("app_list_tasks")({ query: guardId })).structuredContent.tasks.find((task) => task.thread_id === guardId);
-  assert.equal((await guardList()).guard_alert, null);
+  let bytesBefore = rolloutBytes;
+  const firstGuard = await guardList();
+  assert.deepEqual([firstGuard.model, firstGuard.effort, firstGuard.guard_alert.kind], ["current-model", "high", "scope_violation"]);
+  assert.deepEqual(Array.from(firstGuard.guard_alert.files), ["x.py"], "cold scope replay excludes previous turns");
+  assert.ok(rolloutBytes - bytesBefore < 1000000, "cold replay skips the large previous turn");
   reads = rolloutReads;
-  await guardList();
+  vm.runInContext('upsertTrackedTask({thread_id:"guard-cache",allowed_files:["x.py"]})', context);
+  assert.equal((await guardList()).guard_alert, null);
   assert.equal(rolloutReads, reads, "warm Guard must reuse cached state");
   const thirdFailure = JSON.stringify(failures[2]);
+  bytesBefore = rolloutBytes;
   fs.appendFileSync(guardFile, thirdFailure.slice(0, 40));
   assert.equal((await guardList()).guard_alert, null, "an unfinished JSONL event waits for its remaining bytes");
   fs.appendFileSync(guardFile, thirdFailure.slice(40) + "\n");
   assert.equal((await guardList()).guard_alert.count, 3, "failure count survives a turn larger than the 64KB tail");
+  assert.equal(rolloutBytes - bytesBefore, Buffer.byteLength(thirdFailure + "\n"), "both appends read only new bytes");
+  vm.runInContext(`threadSummaryCache.delete(${JSON.stringify(guardFile)})`, context);
+  assert.equal((await guardList()).guard_alert.count, 3, "cold rewind finds the same doom loop");
   assert.equal((await handlers.get("app_get_timeline")({ thread_id: guardId })).structuredContent.guard_alert.count, 3);
   fs.appendFileSync(guardFile, JSON.stringify(toolOutput("exit code: 0")) + "\n");
   assert.equal((await guardList()).guard_alert, null);
@@ -584,6 +762,8 @@ try {
   assert.deepEqual(Array.from((await handlers.get("app_get_timeline")({ thread_id: liveTask.local_id })).structuredContent.live_tail), ["starting worker", "$ node check.mjs"]);
   liveWorker.child.stdout.write('{"type":"thread.started","thread_');
   liveWorker.child.stdout.write('id":"live-thread"}\n');
+  const boundPending = (await list()).structuredContent.tasks.find((task) => task.thread_id === "live-thread");
+  assert.equal(boundPending.local_id, liveTask.local_id, "the placeholder preserves the launch ID before a rollout exists");
   assert.equal(vm.runInContext(`liveLogBuffers.has(${JSON.stringify(liveTask.local_id)})`, context), false);
   let liveTimeline = (await handlers.get("app_get_timeline")({ thread_id: "live-thread" })).structuredContent;
   assert.deepEqual(Array.from(liveTimeline.live_tail), ["starting worker", "$ node check.mjs"], "logs migrate when the thread binds");
@@ -605,7 +785,8 @@ try {
   assert.equal(vm.runInContext('liveLogBuffers.has("live-thread")', context), false, "close schedules buffer cleanup after 60 seconds");
   const explicitScope = (await handlers.get("app_spawn_task")({ cwd, message: "只允许修改 `ignored.py`", allowed_files: ["explicit.py"] })).structuredContent;
   assert.deepEqual(JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.local_id === explicitScope.local_id).allowed_files, ["explicit.py"]);
-  assert.ok(spawned.at(-1).args.at(-1).includes("- explicit.py"));
+  assert.equal(spawned.at(-1).args.at(-1), "-");
+  assert.ok(spawned.at(-1).stdinText.includes("- explicit.py"));
   spawned.at(-1).child.emit("close", 0, null);
   for (const [message, expectedFiles] of [
     ["只允许修改 src/a.ts", ["src/a.ts"]],
@@ -617,6 +798,22 @@ try {
     assert.deepEqual(JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((row) => row.local_id === task.local_id).allowed_files, expectedFiles, message);
     spawned.at(-1).child.emit("close", 0, null);
   }
+
+  const beforeInvalidEffort = fs.readFileSync(tasksFile, "utf8");
+  const launchesBeforeInvalidEffort = spawned.length;
+  for (const [name, args, field] of [
+    ["app_spawn_task", { cwd, message: "invalid" }, "effort"],
+    ["app_send_guidance", { thread_id: "active", message: "invalid" }, "effort"],
+    ["app_handoff_task", { thread_id: "active" }, "effort"],
+    ["app_arena_spawn", { cwd, prompt: "invalid" }, "effort_a"],
+    ["app_arena_spawn", { cwd, prompt: "invalid" }, "effort_b"],
+  ]) {
+    await assert.rejects(handlers.get(name)({ ...args, [field]: "extreme" }), (error) => error.issues?.[0]?.path[0] === field);
+  }
+  await assert.rejects(vm.runInContext(`spawnCodexWorker({ cwd: ${JSON.stringify(cwd)}, message: "invalid", effort: "extreme" })`, context), /Invalid effort/);
+  assert.equal(arenaCalls.length, 0, "invalid effort is rejected before arena-prep can create worktrees");
+  assert.equal(spawned.length, launchesBeforeInvalidEffort);
+  assert.equal(fs.readFileSync(tasksFile, "utf8"), beforeInvalidEffort);
 
   const arenaA = path.join(temp, "arena-a"), arenaB = path.join(temp, "arena-b");
   execFileSync("git", ["-C", cwd, "worktree", "add", "-qb", "arena-a", arenaA]);
@@ -634,8 +831,9 @@ try {
   for (const [side, worker, worktree, model, note] of [["A", workerA, arenaA, "model-a", "关注性能"], ["B", workerB, arenaB, "model-b", "关注测试"]]) {
     assert.equal(worker.options.cwd, worktree);
     assert.equal(worker.args[worker.args.indexOf("-m") + 1], model);
-    assert.ok(worker.args.at(-1).includes(`${side} 路`));
-    assert.ok(worker.args.at(-1).includes(note));
+    assert.equal(worker.args.at(-1), "-");
+    assert.ok(worker.stdinText.includes(`${side} 路`));
+    assert.ok(worker.stdinText.includes(note));
     const task = JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.arena_id === arena.arena_id && task.arena_side === side);
     assert.ok(task);
     emitEvent(worker, { type: "thread.started", thread_id: `arena-${side}` });
@@ -649,7 +847,7 @@ try {
   ].map((event) => JSON.stringify(event)).join("\n") + "\n");
   fs.appendFileSync(path.join(arenaA, "tracked.txt"), "a-added\n");
   execFileSync("git", ["-C", arenaA, "add", "."]);
-  execFileSync("git", ["-C", arenaA, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate A"]);
+  writeFixtureCommit(arenaA, "candidate A", ["-p", "HEAD"]);
   fs.writeFileSync(path.join(arenaA, "new.txt"), "one\ntwo\n");
   fs.symlinkSync(path.join(temp, "missing-target"), path.join(arenaA, "broken-link"));
   fs.symlinkSync(cwd, path.join(arenaA, "directory-link"), "dir");
@@ -718,6 +916,20 @@ try {
   assert.equal((await resolveArena({ arena_id: "arena-discard", action: "discard" })).structuredContent.status, "discarded");
   assert.deepEqual(arenaCalls.at(-1), ["arena-discard", "--repo", cwd, "--worktree", arenaA, "--worktree", arenaB, "--branch", "arena-a", "--branch", "arena-b", "--json"]);
   assert.equal((await listArenas())[1].status, "discarded");
+  const partialFixture = JSON.parse(fs.readFileSync(arenasFile, "utf8"));
+  partialFixture.push({ ...partialFixture[0], arena_id: "arena-partial-clean", status: "ready", winner_side: undefined, cleaned: undefined, cleanup_errors: undefined, remaining_worktrees: undefined, remaining_branches: undefined });
+  fs.writeFileSync(arenasFile, JSON.stringify(partialFixture));
+  arenaMergeCleanupPartial = true;
+  const partialMerged = (await resolveArena({ arena_id: "arena-partial-clean", action: "adopt_b" })).structuredContent;
+  arenaMergeCleanupPartial = false;
+  assert.equal(partialMerged.status, "merged");
+  assert.equal(partialMerged.cleaned, false);
+  assert.deepEqual(Array.from(partialMerged.cleanup_errors), ["worktree busy"]);
+  assert.deepEqual(Array.from(partialMerged.remaining_worktrees), [arenaA]);
+  assert.deepEqual(Array.from(partialMerged.remaining_branches), ["arena-a"]);
+  const persistedPartial = (await listArenas()).find((entry) => entry.arena_id === "arena-partial-clean");
+  assert.equal(persistedPartial.cleaned, false, "cleanup failure state must persist in arenas.json");
+  assert.deepEqual(Array.from(persistedPartial.remaining_branches), ["arena-a"]);
   // A candidate archived after its worker exits still contributes its actual terminal state.
   const archivedArenaFile = path.join(archiveDir, "rollout-arena-archived.jsonl");
   fs.writeFileSync(archivedArenaFile, [
@@ -758,7 +970,269 @@ try {
   const noTokens = (await list()).structuredContent.metrics;
   assert.equal(noTokens.total_input_tokens, 0);
   assert.equal(noTokens.cache_hit_rate, null);
-  console.log(`Checks passed: cold ${coldMs.toFixed(2)} ms, warm ${warmMs.toFixed(2)} ms, 175 files; global metrics, retention/terminal states, Guard parsing, managed resumes, live logs/stops, arena races/symlinks/cleanup, archived details, handoff and preferences verified.`);
+
+  const configFile = path.join(home, "config.toml");
+  const readCatalog = async () => (await list()).structuredContent.model_catalog;
+  fs.writeFileSync(configFile, "model = 'gpt-6.2-sol' # top level\n[profiles.review]\nmodel = \"profile-model\"\nmodel_reasoning_effort = \"ultra\"\n");
+  fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({
+    models: [
+      null, { slug: { toString: null } }, { slug: 123 },
+      { slug: "gpt-6.2-sol", supported_reasoning_levels: [{ effort: "low" }, { effort: { toString: null } }, { effort: 3 }, { effort: "high" }, { effort: "xhigh" }] },
+      { slug: "later-model", supported_efforts: [null, "max"] },
+    ],
+  }));
+  let catalog = await readCatalog();
+  assert.equal(catalog.default_model, "gpt-6.2-sol");
+  assert.equal(catalog.default_effort, "", "do not take a missing top-level default from a profile");
+  assert.deepEqual(Array.from(catalog.models, ({ slug }) => slug), ["gpt-6.2-sol", "later-model"]);
+  assert.deepEqual(Array.from(catalog.models[0].efforts), ["low", "high", "xhigh"]);
+  assert.deepEqual(Array.from(catalog.models[1].efforts), ["max"]);
+  const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+  fs.utimesSync(configFile, stamp, stamp);
+  await readCatalog();
+  fs.writeFileSync(`${configFile}.new`, fs.readFileSync(configFile, "utf8").replace("gpt-6.2-sol", "gpt-6.2-alt"));
+  fs.utimesSync(`${configFile}.new`, stamp, stamp);
+  fs.renameSync(`${configFile}.new`, configFile);
+  assert.equal((await readCatalog()).default_model, "gpt-6.2-alt", "preserved mtime and size must not mask an atomic replacement");
+  fs.writeFileSync(configFile, "model = \"gpt-6.2-sol\"\nmodel_reasoning_effort = 'high'\n[profiles.review]\nmodel_reasoning_effort = \"ultra\"\n");
+  assert.equal((await readCatalog()).default_effort, "high");
+
+  const modelRollout = path.join(sessions, "rollout-model-check.jsonl");
+  const modelContext = (payload) => ({ type: "turn_context", payload });
+  const padding = (size) => ({ type: "event_msg", payload: { type: "padding", text: "x".repeat(size) } });
+  fs.writeFileSync(modelRollout, [
+    { type: "session_meta", payload: { id: "model-check", cwd, originator: "Codex Desktop" } },
+    modelContext({ model: "initial-model", effort: "medium" }),
+    padding(300000),
+    modelContext({ model: "gpt-6.2-sol", effort: "xhigh" }),
+    padding(80000),
+    { type: "event_msg", payload: { type: "task_complete" } },
+  ].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  vm.runInContext('upsertTrackedTask({thread_id:"model-check",model:"stale-model",effort:"low"})', context);
+  const assertModel = async (model, effort) => {
+    const { tasks } = (await handlers.get("app_list_tasks")({ query: "model-check" })).structuredContent;
+    const modelList = tasks.find((task) => task.thread_id === "model-check");
+    const modelDetail = (await handlers.get("app_get_timeline")({ thread_id: "model-check" })).structuredContent;
+    const pythonSummary = JSON.parse(execFileSync(python, ["-c", code, path.join(root, "skills", "agy-codex-bridge", "scripts"), modelRollout, String(now / 1000)], { encoding: "utf8" }));
+    for (const task of [modelList, modelDetail, pythonSummary]) {
+      assert.deepEqual([task.model, task.effort, task.originator_kind], [model, effort, "desktop"]);
+    }
+  };
+  await assertModel("gpt-6.2-sol", "xhigh");
+  const nullHandoff = await handlers.get("app_handoff_task")({ thread_id: "model-check", model: null, effort: null });
+  assert.ok(nullHandoff.structuredContent.local_id);
+  let inheritedArgs = spawned.at(-1).args;
+  assert.equal(inheritedArgs[inheritedArgs.indexOf("-m") + 1], "gpt-6.2-sol");
+  assert.ok(inheritedArgs.includes('model_reasoning_effort="xhigh"'));
+  spawned.at(-1).child.emit("close", 0, null);
+
+  fs.appendFileSync(modelRollout, [modelContext({ model: "next-model" }), padding(80000)].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  await assertModel("next-model", null);
+  fs.appendFileSync(modelRollout, [
+    modelContext({ model: "previous-model", effort: "high" }),
+    modelContext({ model: "latest-model", effort: null }),
+    modelContext({ effort: "ultra" }),
+  ].map((e) => JSON.stringify(e)).join("\n"));
+  await assertModel("latest-model", null);
+  await handlers.get("app_handoff_task")({ thread_id: "model-check", model: null, effort: null });
+  inheritedArgs = spawned.at(-1).args;
+  assert.equal(inheritedArgs[inheritedArgs.indexOf("-m") + 1], "latest-model");
+  assert.ok(!inheritedArgs.some((arg) => arg.startsWith("model_reasoning_effort=")), "a cleared effort must not inherit stale metadata");
+  spawned.at(-1).child.emit("close", 0, null);
+  const cliDetail = (await handlers.get("app_get_timeline")({ thread_id: "idle-0" })).structuredContent;
+  assert.equal(cliDetail.originator_kind, "cli");
+  const cliTasks = (await handlers.get("app_list_tasks")({ query: "idle-0" })).structuredContent.tasks;
+  assert.equal(cliTasks.find((task) => task.thread_id === "idle-0").originator_kind, "cli");
+  assert.equal(actual.originator_kind, "headless");
+  await handlers.get("app_spawn_task")({ cwd, message: "effort test", model: "gpt-6.2-sol", effort: "xhigh" });
+  assert.ok(spawned.at(-1).args.includes('-c') && spawned.at(-1).args.includes('model_reasoning_effort="xhigh"'));
+  spawned.at(-1).child.emit("close", 0, null);
+
+  fs.writeFileSync(configFile, String.raw`
+# [commented_table]
+"notes.key" = """
+Escaped delimiters: \""" and \"\"\", and a backslash: \\
+[fake]
+model = "fake-inside-multiline"
+model_reasoning_effort = "ultra"
+"""
+'other notes' = '''
+[also_fake]
+model = "fake-inside-literal"
+'''
+root_array = [
+  [1, 2],
+  "[array_string]",
+]
+"mo\u0064el" = """
+real-top-\
+    model""" # [trailing_comment]
+'model_reasoning_effort' = '''
+HIGH'''
+[[profiles.review]]
+model = "profile-model"
+model_reasoning_effort = "ultra"
+`);
+  fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({
+    models: [{ slug: "real-top-model", supported_reasoning_levels: [{ effort: "low" }, { effort: "bogus_level" }, { effort: "high" }] }],
+  }));
+  const catCheck = (await list()).structuredContent.model_catalog;
+  assert.equal(catCheck.default_model, "real-top-model");
+  assert.equal(catCheck.default_effort, "high");
+  assert.deepEqual(Array.from(catCheck.models[0].efforts), ["low", "high"]);
+
+  // Replace rollout with a larger new-inode file containing a different turn_context
+  const replacementPath = path.join(sessions, "rollout-model-check.tmp");
+  fs.writeFileSync(replacementPath, [
+    { type: "session_meta", payload: { id: "model-check", cwd, originator: "Codex Desktop" } },
+    { type: "turn_context", payload: { model: "replaced-inode-model", effort: "ultra" } },
+    { type: "event_msg", payload: { type: "task_complete", last_agent_message: "x".repeat(2048) } },
+  ].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  fs.renameSync(replacementPath, modelRollout);
+  const replacedTask = (await list()).structuredContent.tasks.find((t) => t.thread_id === "model-check");
+  assert.equal(replacedTask.model, "replaced-inode-model");
+  assert.equal(replacedTask.effort, "ultra");
+
+  // Handoff overriding ONLY model must not carry old "ultra" effort onto the new model
+  await handlers.get("app_handoff_task")({ thread_id: "model-check", model: "brand-new-model" });
+  const switchedArgs = spawned.at(-1).args;
+  assert.equal(switchedArgs[switchedArgs.indexOf("-m") + 1], "brand-new-model");
+  assert.ok(!switchedArgs.some((arg) => arg.startsWith("model_reasoning_effort=")), "model-only handoff must not inherit old effort");
+  spawned.at(-1).child.emit("close", 0, null);
+
+  fs.appendFileSync(modelRollout, JSON.stringify(modelContext({ model: "legacy-model", effort: "minimal" })) + "\n");
+  const legacyHandoff = (await handlers.get("app_handoff_task")({ thread_id: "model-check" })).structuredContent;
+  const legacyWorker = spawned.at(-1);
+  assert.equal(legacyWorker.args[legacyWorker.args.indexOf("-m") + 1], "legacy-model");
+  assert.ok(!legacyWorker.args.some((arg) => arg.startsWith("model_reasoning_effort=")));
+  const legacyTask = JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.local_id === legacyHandoff.local_id);
+  assert.equal(legacyTask.effort, undefined, "unsupported historical effort does not block handoff or reach the new task");
+  legacyWorker.child.emit("close", 0, null);
+  queueOutput = "Warning: no active session to resume";
+  assert.equal((await guidance({ thread_id: "model-check", message: "继续" })).structuredContent.mode, "exec_resume");
+  assert.ok(!spawned.at(-1).args.some((arg) => arg.startsWith("model_reasoning_effort=")));
+  const resumedLegacy = JSON.parse(fs.readFileSync(tasksFile, "utf8")).find((task) => task.thread_id === "model-check");
+  assert.deepEqual([resumedLegacy.model, resumedLegacy.effort], ["legacy-model", null]);
+  spawned.at(-1).child.emit("close", 0, null);
+  queueOutput = "queued";
+  fs.unlinkSync(modelRollout);
+
+  const diskFixtures = ["size", "mtime", "inode"].map((key) => path.join(sessions, `rollout-disk-${key}.jsonl`));
+  const diskStamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+  for (const [i, fixture] of diskFixtures.entries()) {
+    fs.writeFileSync(fixture, JSON.stringify({ type: "session_meta", payload: { id: `disk-${i}`, cwd } }) + "\n");
+    fs.utimesSync(fixture, diskStamp, diskStamp);
+  }
+  await list();
+  writeSummaryCache();
+  const diskFile = path.join(temp, "data", "rollout-summary-cache.json");
+  const disk = JSON.parse(fs.readFileSync(diskFile, "utf8"));
+  assert.equal(disk.version, 1);
+  for (const fixture of diskFixtures) {
+    const stat = fs.statSync(fixture);
+    const entry = disk.entries[fixture];
+    assert.deepEqual([entry.ino, entry.mtimeMs, entry.size], [stat.ino, stat.mtimeMs, stat.size]);
+    assert.deepEqual(entry.guard.files, []);
+  }
+  const restartedTools = new Map();
+  const restarted = vm.createContext({
+    ...context,
+    McpServer: class {
+      registerResource() {}
+      registerTool(name, config, handler) { restartedTools.set(name, handler); }
+    },
+  });
+  vm.runInContext(source, restarted, { filename: sourcePath });
+  reads = rolloutReads;
+  const fromDisk = (await restartedTools.get("open_codex_board")()).structuredContent;
+  assert.equal(fromDisk.boot_loading, undefined, "a fresh process with cache data opens the full board");
+  assert.equal(rolloutReads, reads, "persistent cache bypasses every rollout body read");
+  assert.ok(fromDisk.tasks.some((task) => task.thread_id === "disk-0"));
+
+  fs.appendFileSync(diskFixtures[0], JSON.stringify({ type: "turn_context", payload: { model: "new-size" } }) + "\n");
+  fs.utimesSync(diskFixtures[0], diskStamp, diskStamp);
+  fs.utimesSync(diskFixtures[1], diskStamp, new Date(diskStamp.getTime() + 2000));
+  const replacement = diskFixtures[2] + ".new";
+  fs.writeFileSync(replacement, fs.readFileSync(diskFixtures[2], "utf8").replace("disk-2", "disk-3"));
+  fs.utimesSync(replacement, diskStamp, diskStamp);
+  fs.renameSync(replacement, diskFixtures[2]);
+  const refreshedDisk = (await restartedTools.get("app_list_tasks")({ query: "disk-" })).structuredContent.tasks;
+  assert.equal(rolloutReads, reads + 3, "size, mtime and inode each invalidate the corresponding disk entry");
+  assert.equal(refreshedDisk.find((task) => task.thread_id === "disk-0").model, "new-size");
+  assert.ok(refreshedDisk.some((task) => task.thread_id === "disk-3"));
+
+  // Windows Python probing skips broken Store stubs / old Python (<3.9) via side-effect-free probe,
+  // never replays failed business commands, honors PYTHON_BIN, and blocks oversized Windows UTF-16 queue argv.
+  const winProbes = [];
+  const winHandlers = new Map();
+  const winEnv = { ...process.env, CODEX_HOME: home };
+  delete winEnv.PYTHON_BIN;
+  let winBizRuns = 0;
+  const winCtx = vm.createContext({
+    ...context,
+    process: { ...process, platform: "win32", argv: [process.execPath, "server", `--data_dir=${temp}/win-data`], env: winEnv },
+    promisify: () => async (binary, args) => {
+      winProbes.push([binary, ...args]);
+      if (args.includes("-c") && args.some((a) => a.includes("sys.version_info"))) {
+        if (binary === "python") throw Object.assign(new Error("old or store stub"), { code: 2 });
+        if (binary === "py" && args[0] === "-3") return { stdout: "", stderr: "" };
+      }
+      if (args.some((a) => typeof a === "string" && a.endsWith("codex_ctl.py"))) {
+        winBizRuns += 1;
+        throw Object.assign(new Error("arena-prep failed"), { code: 1, stderr: "branch exists" });
+      }
+      throw new Error(`unexpected command: ${binary} ${args.join(" ")}`);
+    },
+    McpServer: class {
+      registerResource() {}
+      registerTool(name, config, handler) { winHandlers.set(name, handler); }
+    },
+  });
+  vm.runInContext(source, winCtx, { filename: sourcePath });
+  // Business failure executes exactly once on the probed interpreter and is never replayed on fallbacks.
+  await assert.rejects(vm.runInContext('runCtl(["arena-prep", "--cwd", ".", "--arena-id", "dup", "--json"])', winCtx), /arena-prep failed/);
+  assert.equal(winBizRuns, 1, "failed business commands must never be replayed on fallback interpreters");
+  assert.equal(winProbes[0][0], "python");
+  assert.deepEqual(winProbes[1].slice(0, 2), ["py", "-3"]);
+  assert.deepEqual(winProbes[2].slice(0, 2), ["py", "-3"]);
+  winEnv.PYTHON_BIN = "C:\\Python312\\python.exe";
+  assert.deepEqual(JSON.parse(JSON.stringify(await vm.runInContext("resolvePythonCommand()", winCtx))), { cmd: "C:\\Python312\\python.exe", prefixArgs: [] });
+  const winDesktopFile = path.join(sessions, "rollout-win-desktop.jsonl");
+  fs.writeFileSync(winDesktopFile, JSON.stringify({ type: "session_meta", payload: { id: "win-desktop", cwd, originator: "Codex Desktop" } }) + "\n");
+  const probesBeforeLongQueue = winProbes.length;
+  // Both surrogate-pair emojis and quote-heavy escaping trigger UTF-16 full-argv rejection before codex queue.
+  for (const oversized of ["🚀".repeat(17000), '"'.repeat(16000)]) {
+    await assert.rejects(
+      winHandlers.get("app_send_guidance")({ thread_id: "win-desktop", message: oversized }),
+      /message_too_long/,
+    );
+  }
+  assert.equal(winProbes.length, probesBeforeLongQueue, "oversized Windows queue message fails before invoking codex queue");
+  // OS-level E2BIG / ENAMETOOLONG from codex queue also map cleanly to message_too_long; exhausted Python probes throw without running business commands.
+  for (const errCode of ["E2BIG", "ENAMETOOLONG"]) {
+    let bizRan = 0;
+    const errHandlers = new Map();
+    const errCtx = vm.createContext({
+      ...context,
+      process: { ...process, platform: "win32", argv: [process.execPath, "server", `--data_dir=${temp}/win-err`], env: { ...winEnv, PYTHON_BIN: "" } },
+      promisify: () => async (binary, args) => {
+        if (args.includes("queue")) throw Object.assign(new Error(errCode), { code: errCode });
+        if (args.some((a) => typeof a === "string" && a.endsWith("codex_ctl.py"))) bizRan += 1;
+        throw Object.assign(new Error("missing python"), { code: "ENOENT" });
+      },
+      McpServer: class {
+        registerResource() {}
+        registerTool(name, config, handler) { errHandlers.set(name, handler); }
+      },
+    });
+    vm.runInContext(source, errCtx, { filename: sourcePath });
+    await assert.rejects(errHandlers.get("app_send_guidance")({ thread_id: "win-desktop", message: "short" }), /message_too_long/);
+    await assert.rejects(vm.runInContext('runCtl(["status", "--json"])', errCtx), /Python 3\.9\+ not found/);
+    assert.equal(bizRan, 0, "exhausted Python probes must fail before executing any business command");
+  }
+  fs.unlinkSync(winDesktopFile);
+
+  console.log(`Checks passed: cold ${coldMs.toFixed(2)} ms, warm ${warmMs.toFixed(2)} ms, 175 files; model/effort parity, catalog, Zod validation, queue/resume overrides, handoff and existing server regressions verified.`);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }

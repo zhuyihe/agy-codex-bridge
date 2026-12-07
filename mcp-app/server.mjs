@@ -16,31 +16,200 @@ while (!fs.existsSync(path.join(PLUGIN_ROOT, "plugin.json"))) {
   if (parent === PLUGIN_ROOT) throw new Error("Cannot locate plugin.json above the server entry point");
   PLUGIN_ROOT = parent;
 }
-const CODEX_CTL = path.join(PLUGIN_ROOT, "skills", "codex-bridge", "scripts", "codex_ctl.py");
+const CODEX_CTL = path.join(PLUGIN_ROOT, "skills", "agy-codex-bridge", "scripts", "codex_ctl.py");
 const BOARD_HTML_PATH = process.env.CODEX_BOARD_HTML || path.join(PLUGIN_ROOT, "mcp-app", "dist", "board.html");
-const APP_URI = "ui://codex-bridge/board.html";
+const APP_URI = "ui://agy-codex-bridge/board.html";
 
 function parseDataDir() {
   for (const arg of process.argv.slice(2)) {
     if (arg.startsWith("--data_dir=")) return arg.slice("--data_dir=".length);
   }
-  return path.join(os.homedir(), ".gemini", "config", "plugin-data", "codex-bridge");
+  return process.env.CODEX_BOARD_DATA_DIR || path.join(os.homedir(), ".gemini", "config", "plugin-data", "agy-codex-bridge");
 }
 
 const DATA_DIR = parseDataDir();
 const TASKS_FILE = path.join(DATA_DIR, "tasks.json");
 const ARENAS_FILE = path.join(DATA_DIR, "arenas.json");
 const PREFS_FILE = path.join(DATA_DIR, "prefs.json");
+const SUMMARY_CACHE_FILE = path.join(DATA_DIR, "rollout-summary-cache.json");
 let prefs = loadPrefs();
 const notifiedEvents = new Set();
 const activeChildren = new Map();
 const liveLogBuffers = new Map();
 let workerSequence = 0;
 const CODEX_HOME = path.resolve((process.env.CODEX_HOME || path.join(os.homedir(), ".codex")).replace(/^~(?=$|[\\/])/, os.homedir()));
-const threadSummaryCache = new Map();
+const threadSummaryCache = loadSummaryCache();
+const hasSavedSummaries = [...threadSummaryCache.keys()].some((file) => file.startsWith(path.join(CODEX_HOME, "sessions") + path.sep));
 const threadTimelineCache = new Map();
+const gitChangesCache = new Map();
+const ROLLOUT_BLOCK_SIZE = 65536;
+const ROLLOUT_HEAD_LIMIT = 4 * ROLLOUT_BLOCK_SIZE;
+const START_MARKER = Buffer.from('"task_started"');
+const CONTEXT_MARKER = Buffer.from('"turn_context"');
+const anchorReadBuffer = Buffer.allocUnsafe(1024 * 1024 + CONTEXT_MARKER.length - 1);
+let summaryCacheDirty = false;
+let summaryCacheTimer;
+const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 let sessionNamesCache = { mtimeMs: -1, size: -1, names: new Map() };
+let modelCatalogCache = { key: "", data: { default_model: "", default_effort: "", models: [] } };
+
+function normalizeEffort(value) {
+  const effort = typeof value === "string" ? value.trim().toLowerCase() : undefined;
+  return VALID_EFFORTS.includes(effort) ? effort : undefined;
+}
+
+function inheritedEffort(model, previousModel, previousEffort) {
+  return model == null || model === previousModel ? normalizeEffort(previousEffort) : undefined;
+}
+
+function readRootModelConfig(raw) {
+  const source = raw.replace(/\r\n/g, "\n");
+  const values = new Map();
+  const escapes = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+  const bareKey = /[A-Za-z0-9_-]+/y;
+  let cursor = 0;
+
+  function readString() {
+    const quote = source[cursor];
+    const multiline = source.startsWith(quote.repeat(3), cursor);
+    cursor += multiline ? 3 : 1;
+    if (multiline && source[cursor] === "\n") cursor++;
+    let value = "";
+    while (cursor < source.length) {
+      const char = source[cursor++];
+      if (char === quote) {
+        if (!multiline) return value;
+        let run = 1;
+        while (source[cursor] === quote) { cursor++; run++; }
+        if (run >= 3) return value + quote.repeat(run - 3);
+        value += quote.repeat(run);
+      } else if (char === "\\" && quote === '"') {
+        if (multiline) {
+          let end = cursor;
+          while (source[end] === " " || source[end] === "\t") end++;
+          if (source[end] === "\n") {
+            cursor = end + 1;
+            while (/[ \t\n]/.test(source[cursor] ?? "")) cursor++;
+            continue;
+          }
+        }
+        const escape = source[cursor++];
+        if (escape === "u" || escape === "U") {
+          const width = escape === "u" ? 4 : 8;
+          const hex = source.slice(cursor, cursor + width);
+          if (hex.length !== width || !/^[\da-f]+$/i.test(hex)) throw new SyntaxError("Invalid TOML Unicode escape");
+          value += String.fromCodePoint(parseInt(hex, 16));
+          cursor += width;
+        } else {
+          if (escapes[escape] === undefined) throw new SyntaxError("Invalid TOML string escape");
+          value += escapes[escape];
+        }
+      } else {
+        if (!multiline && char === "\n") break;
+        value += char;
+      }
+    }
+    throw new SyntaxError("Unterminated TOML string");
+  }
+
+  const skipSpaces = () => {
+    while (source[cursor] === " " || source[cursor] === "\t") cursor++;
+  };
+  const atString = () => source[cursor] === '"' || source[cursor] === "'";
+  while (cursor < source.length) {
+    skipSpaces();
+    if (source[cursor] === "[") break;
+    let key;
+    if (atString()) {
+      key = readString();
+    } else {
+      bareKey.lastIndex = cursor;
+      const match = bareKey.exec(source);
+      if (match) {
+        key = match[0];
+        cursor = bareKey.lastIndex;
+      }
+    }
+    if (key === "model" || key === "model_reasoning_effort") {
+      skipSpaces();
+      if (source[cursor] === "=") {
+        cursor++;
+        skipSpaces();
+        if (atString()) values.set(key, readString().trim());
+      }
+    }
+
+    // Skip the rest of this assignment, including strings and newlines inside arrays.
+    let depth = 0;
+    while (cursor < source.length) {
+      const char = source[cursor];
+      if (char === "#") {
+        const newline = source.indexOf("\n", cursor);
+        cursor = newline < 0 ? source.length : newline;
+      } else if (atString()) {
+        readString();
+      } else {
+        cursor++;
+        if (char === "\n" && depth === 0) break;
+        if (char === "[" || char === "{") depth++;
+        if (char === "]" || char === "}") depth--;
+      }
+    }
+  }
+  return values;
+}
+
+function readModelCatalog() {
+  const cfgPath = path.join(CODEX_HOME, "config.toml");
+  const cachePath = path.join(CODEX_HOME, "models_cache.json");
+  let cfgStat = null;
+  let cacheStat = null;
+  try { cfgStat = fs.statSync(cfgPath); } catch {}
+  try { cacheStat = fs.statSync(cachePath); } catch {}
+  const key = [cfgStat, cacheStat].map((stat) => stat ? `${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}` : "0").join("|");
+  if (modelCatalogCache.key === key) return modelCatalogCache.data;
+
+  let defaultModel = "";
+  let defaultEffort = "";
+  if (cfgStat) {
+    try {
+      const values = readRootModelConfig(fs.readFileSync(cfgPath, "utf8"));
+      defaultModel = values.get("model") ?? "";
+      defaultEffort = normalizeEffort(values.get("model_reasoning_effort")) ?? "";
+    } catch {}
+  }
+  const models = [];
+  const seen = new Set();
+  if (cacheStat) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+      const list = Array.isArray(parsed?.models) ? parsed.models : Array.isArray(parsed) ? parsed : [];
+      for (const item of list) {
+        const candidate = item?.slug ?? item?.id ?? item?.model;
+        if (typeof candidate !== "string") continue;
+        const slug = candidate.trim();
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        const rawLevels = Array.isArray(item.supported_reasoning_levels) ? item.supported_reasoning_levels
+          : Array.isArray(item.supported_efforts) ? item.supported_efforts : [];
+        const efforts = Array.from(new Set(rawLevels
+          .map((lvl) => typeof lvl === "string" ? lvl : lvl?.effort ?? lvl?.level)
+          .map(normalizeEffort)
+          .filter(Boolean)));
+        models.push({ slug, efforts: efforts.length ? efforts : ["low", "medium", "high", "xhigh"] });
+      }
+    } catch {}
+  }
+  if (defaultModel && !seen.has(defaultModel)) {
+    models.unshift({ slug: defaultModel, efforts: ["low", "medium", "high", "xhigh"] });
+  }
+  const data = { default_model: defaultModel, default_effort: defaultEffort, models };
+  modelCatalogCache = { key, data };
+  return data;
+}
 let sessionMetrics;
+let hasWarmSessionIndex = false;
+let warmScanPromise;
 
 function loadPrefs() {
   try {
@@ -262,6 +431,10 @@ function updateShadowGuard(state, event) {
     state.files.clear();
     state.calls.clear();
     state.lastCommand = state.lastFailure = "";
+    state.partial = false;
+  } else if (event.type === "event_msg" && p?.type === "task_complete") {
+    state.failures = 0;
+    state.lastFailure = "";
   } else if (event.type === "response_item" && p) {
     if (p.type === "message" && p.role === "assistant") {
       for (const block of assistantText(p).matchAll(/\[external_agent_tool_call:\s*([^\]]+)\]([\s\S]*?)\[\/external_agent_tool_call\]|\[external_agent_tool_result\]([\s\S]*?)\[\/external_agent_tool_result\]/g)) {
@@ -287,8 +460,34 @@ function updateShadowGuard(state, event) {
 function consumeGuardBytes(state, bytes) {
   const data = Buffer.concat([state.pending, bytes]);
   const end = data.lastIndexOf(10);
-  if (end >= 0) for (const event of parseJsonLines(data.subarray(0, end).toString("utf8"))) updateShadowGuard(state, event);
+  if (end >= 0) {
+    for (const event of parseJsonLines(data.subarray(0, end).toString("utf8"))) {
+      state.turnContext = readTurnContext(event) ?? state.turnContext;
+      updateShadowGuard(state, event);
+    }
+  }
   state.pending = data.subarray(end + 1);
+}
+
+const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
+
+function normalizeSandboxMode(policy) {
+  const raw = policy && typeof policy === "object" && !Array.isArray(policy) ? policy.type : policy;
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase().replace(/_/g, "-");
+  return VALID_SANDBOXES.has(normalized) ? normalized : null;
+}
+
+function readTurnContext(event) {
+  if (event.type !== "turn_context") return;
+  const { model, effort, sandbox_policy } = event.payload || {};
+  if (typeof model === "string" && model.trim()) {
+    return {
+      model: model.trim(),
+      effort: typeof effort === "string" ? effort.trim() || null : null,
+      sandbox_mode: normalizeSandboxMode(sandbox_policy),
+    };
+  }
 }
 
 function shadowGuardAlert(state, task = {}) {
@@ -301,20 +500,14 @@ function shadowGuardAlert(state, task = {}) {
   return null;
 }
 
-function summarizeRolloutContent(head, tail, file, stat, guardState) {
-  const first = parseJsonLines(head.split("\n", 1)[0])[0];
-  const meta = first?.type === "session_meta" ? first.payload : null;
-  const id = meta?.id || meta?.session_id;
+function summarizeRolloutContent(meta, title, tailEvents, file, stat) {
+  const id = meta.id || meta.session_id;
   let summary = null;
   if (id) {
-    if (!guardState) {
-      guardState = newShadowGuard(meta);
-      for (const event of parseJsonLines(tail)) updateShadowGuard(guardState, event);
-    }
     let status = "idle", terminal = false, reply = "", turnId = null, usage = null;
     let turnStartedAt = null, activeStep = "", tokenStats = null;
     const calls = [];
-    for (const event of parseJsonLines(tail)) {
+    for (const event of tailEvents) {
       const p = event.payload;
       if (!p || typeof p !== "object" || Array.isArray(p)) continue;
       if (event.type === "event_msg") {
@@ -363,76 +556,287 @@ function summarizeRolloutContent(head, tail, file, stat, guardState) {
         }
       }
     }
-    summary = { thread_id: String(id), thread_name: firstUserTitle(parseJsonLines(head)), cwd: meta.cwd || "", originator: meta.originator || "",
+    const originator = meta.originator || "";
+    const originatorKind = /^codex_exec$/i.test(originator) ? "headless" : /desktop/i.test(originator) ? "desktop" : "cli";
+    summary = { thread_id: String(id), thread_name: title, cwd: meta.cwd || "", originator,
+      originator_kind: originatorKind,
       cli_version: meta.cli_version || "", is_subthread: Boolean(meta.parent_thread_id) || ["thread_source", "source", "originator", "agent_role", "model"]
         .some((key) => /review|subagent/i.test(typeof meta[key] === "object" ? JSON.stringify(meta[key]) : String(meta[key] || ""))) || reply.includes('"risk_level"'),
       status, activity_hint: activityHint(calls), context_usage: usage, last_turn_id: turnId,
-      turn_started_at: turnStartedAt, active_step: activeStep, token_stats: tokenStats, guard_alert: shadowGuardAlert(guardState),
+      turn_started_at: turnStartedAt, active_step: activeStep, token_stats: tokenStats,
       size_bytes: stat.size, mtime: Math.floor(stat.mtimeMs / 1000), rollout_path: file, last_reply_preview: stripPreview(reply) };
   }
   return summary;
 }
 
+function rolloutCacheMatches(entry, stat) {
+  return entry && entry.ino === stat.ino && entry.mtimeMs === stat.mtimeMs && entry.size === stat.size;
+}
+
+function loadSummaryCache() {
+  const cache = new Map();
+  try {
+    const data = JSON.parse(fs.readFileSync(SUMMARY_CACHE_FILE, "utf8"));
+    if (data.version !== 1) return cache;
+    for (const [file, saved] of Object.entries(data.entries || {})) {
+      const { ino, mtimeMs, size, summary, guard } = saved || {};
+      if (summary?.rollout_path !== file || !Array.isArray(guard?.files) || !("sandbox_mode" in summary)) continue;
+      cache.set(file, { ino, mtimeMs, size, summary,
+        guardState: { ...newShadowGuard(guard.meta), ...guard, files: new Set(guard.files) } });
+    }
+  } catch {}
+  return cache;
+}
+
+function scheduleSummaryCacheSave() {
+  if (!summaryCacheDirty) return;
+  summaryCacheDirty = false;
+  clearTimeout(summaryCacheTimer);
+  summaryCacheTimer = setTimeout(() => {
+    try {
+      const entries = {};
+      for (const [file, { ino, mtimeMs, size, summary, guardState }] of threadSummaryCache) {
+        if (!summary) continue;
+        const { meta, failures, files, lastCommand, lastFailure, turnContext, partial } = guardState;
+        entries[file] = { ino, mtimeMs, size, summary,
+          guard: { meta, failures, files: [...files], lastCommand, lastFailure, turnContext, partial } };
+      }
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmp = SUMMARY_CACHE_FILE + "." + process.pid + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
+      fs.renameSync(tmp, SUMMARY_CACHE_FILE);
+    } catch {}
+  }, 300);
+  summaryCacheTimer.unref();
+}
+
+function readRolloutBytes(fd, start, end, scratch) {
+  const bytes = scratch ? scratch.subarray(0, end - start) : Buffer.allocUnsafe(end - start);
+  for (let offset = 0; offset < bytes.length;) {
+    const count = fs.readSync(fd, bytes, offset, bytes.length - offset, start + offset);
+    if (!count) throw new Error("Rollout changed while being read");
+    offset += count;
+  }
+  return bytes;
+}
+
+function rolloutLineStart(fd, before) {
+  for (let end = before; end > 0;) {
+    const from = Math.max(0, end - ROLLOUT_BLOCK_SIZE);
+    const newline = readRolloutBytes(fd, from, end).lastIndexOf(10);
+    if (newline >= 0) return from + newline + 1;
+    end = from;
+  }
+  return 0;
+}
+
+function rolloutEventAt(fd, block, base, index, end) {
+  const left = index > 0 ? block.lastIndexOf(10, index - 1) : -1;
+  const right = block.indexOf(10, index);
+  if ((left >= 0 || base === 0) && (right >= 0 || base + block.length === end)) {
+    return { offset: base + left + 1, event: parseJsonLines(block.subarray(left + 1, right < 0 ? undefined : right).toString("utf8"))[0] };
+  }
+  const start = left < 0 ? rolloutLineStart(fd, base) : base + left + 1;
+  let stop = right < 0 ? base + block.length : base + right;
+  if (right < 0) {
+    while (stop < end) {
+      const to = Math.min(end, stop + ROLLOUT_BLOCK_SIZE);
+      const newline = readRolloutBytes(fd, stop, to).indexOf(10);
+      stop = newline < 0 ? to : stop + newline;
+      if (newline >= 0) break;
+    }
+  }
+  return { offset: start, event: parseJsonLines(readRolloutBytes(fd, start, stop).toString("utf8"))[0] };
+}
+
+function findRolloutAnchors(fd, before, needStart, needContext) {
+  let startOffset, turnContext;
+  for (let end = before; end > 0 && (needStart || needContext);) {
+    // Most anchors are nearby. For distant ones, read several blocks per syscall.
+    const scanned = before - end;
+    const readSize = ROLLOUT_BLOCK_SIZE * (scanned === 0 ? 1 : scanned < 5 * ROLLOUT_BLOCK_SIZE ? 4 : 16);
+    const low = Math.max(0, end - readSize);
+    const readEnd = Math.min(before, end + CONTEXT_MARKER.length - 1);
+    const readAhead = readRolloutBytes(fd, low, readEnd, anchorReadBuffer);
+    for (let high = end; high > low && (needStart || needContext);) {
+      const base = Math.max(low, high - ROLLOUT_BLOCK_SIZE);
+      const bytes = readAhead.subarray(base - low, high - low + CONTEXT_MARKER.length - 1);
+      for (const marker of [START_MARKER, CONTEXT_MARKER]) {
+        if (marker === START_MARKER ? !needStart : !needContext) continue;
+        for (let i = bytes.lastIndexOf(marker, high - base - 1); i >= 0; i = i ? bytes.lastIndexOf(marker, i - 1) : -1) {
+          const { offset, event } = rolloutEventAt(fd, readAhead, low, base - low + i, before);
+          if (marker === START_MARKER) {
+            if (event?.type !== "event_msg" || event.payload?.type !== "task_started") continue;
+            startOffset = offset;
+            needStart = false;
+          } else {
+            turnContext = event && readTurnContext(event);
+            if (!turnContext) continue;
+            needContext = false;
+          }
+          break;
+        }
+      }
+      high = base;
+    }
+    end = low;
+  }
+  return { startOffset, turnContext };
+}
+
+function needsFullGuard(summary, meta, task) {
+  return summary && (summary.status === "running" || ["research", "review"].includes(task?.role || meta.role)
+    || ["research", "review"].includes(inferRole(summary, task))
+    || (task?.allowed_files ?? meta.allowed_files)?.length);
+}
+
+function readRolloutEntry(fd, file, stat, names, tracked, previous) {
+  const { ino, mtimeMs, size } = stat;
+  let meta, title, head, tail, guardState;
+  const append = previous?.summary && previous.tail && previous.ino === ino && size > previous.size;
+  if (append) {
+    ({ head, tail, guardState } = previous);
+    meta = guardState.meta;
+    title = previous.summary.thread_name;
+    for (let offset = previous.size; offset < size;) {
+      const end = Math.min(size, offset + ROLLOUT_BLOCK_SIZE);
+      const bytes = readRolloutBytes(fd, offset, end);
+      if (head && offset < ROLLOUT_HEAD_LIMIT) {
+        head = Buffer.concat([head, bytes.subarray(0, ROLLOUT_HEAD_LIMIT - offset)]);
+      }
+      tail = Buffer.concat([tail, bytes]).subarray(-(ROLLOUT_BLOCK_SIZE + 1));
+      consumeGuardBytes(guardState, bytes);
+      offset = end;
+    }
+    if (head) title = firstUserTitle(parseJsonLines(head.toString("utf8")));
+  } else {
+    head = readRolloutBytes(fd, 0, Math.min(size, ROLLOUT_BLOCK_SIZE));
+    let headEvents = parseJsonLines(head.toString("utf8"));
+    meta = headEvents[0]?.type === "session_meta" ? headEvents[0].payload || {} : {};
+    title = firstUserTitle(headEvents);
+    if (!title && size > ROLLOUT_BLOCK_SIZE) {
+      head = Buffer.concat([head, readRolloutBytes(fd, head.length, Math.min(size, ROLLOUT_HEAD_LIMIT))]);
+      headEvents = parseJsonLines(head.toString("utf8"));
+      if (headEvents[0]?.type === "session_meta") meta = headEvents[0].payload || {};
+      title = firstUserTitle(headEvents);
+    }
+    tail = size <= head.length ? head.subarray(-(ROLLOUT_BLOCK_SIZE + 1))
+      : readRolloutBytes(fd, Math.max(0, size - ROLLOUT_BLOCK_SIZE - 1), size);
+    guardState = newShadowGuard(meta);
+  }
+
+  const tailOffset = size - tail.length;
+  const firstNewline = tailOffset ? tail.indexOf(10) : -1;
+  const skip = tailOffset && firstNewline < 0 ? tail.length : firstNewline + 1;
+  const tailData = tail.subarray(skip);
+  const completeEnd = tailData.lastIndexOf(10) + 1;
+  const tailEvents = parseJsonLines(tailData.subarray(0, completeEnd).toString("utf8"));
+  const pending = tailData.subarray(completeEnd);
+  const pendingEvent = pending.length ? parseJsonLines(pending.toString("utf8"))[0] : undefined;
+  const summary = summarizeRolloutContent(meta, title, pendingEvent ? [...tailEvents, pendingEvent] : tailEvents, file, stat);
+  const id = summary?.thread_id;
+  const required = summary && needsFullGuard({ ...summary, thread_name: names.get(id) || title }, meta, tracked.get(id));
+
+  if (append && guardState.partial && required) return readRolloutEntry(fd, file, stat, names, tracked);
+  if (!append && summary) {
+    const latestStart = tailEvents.findLastIndex((event) => event.type === "event_msg" && event.payload?.type === "task_started");
+    let tailContext;
+    for (let i = tailEvents.length - 1; i >= 0 && !tailContext; i--) tailContext = readTurnContext(tailEvents[i]);
+    const tailStart = tailOffset + skip;
+    const anchors = findRolloutAnchors(fd, tailStart, required && latestStart < 0, !tailContext);
+    guardState.turnContext = anchors.turnContext;
+    if (tailStart && latestStart < 0) {
+      if (required) {
+        for (let offset = anchors.startOffset ?? 0; offset < tailStart;) {
+          const end = Math.min(tailStart, offset + ROLLOUT_BLOCK_SIZE);
+          consumeGuardBytes(guardState, readRolloutBytes(fd, offset, end));
+          offset = end;
+        }
+      } else {
+        // Scope changes or a later active turn can request a full replay.
+        guardState.partial = true;
+      }
+    }
+    if (tailContext) guardState.turnContext = tailContext;
+    for (let i = Math.max(0, latestStart); i < tailEvents.length; i++) updateShadowGuard(guardState, tailEvents[i]);
+    if (tailOffset && firstNewline < 0) {
+      if (!guardState.pending.length) guardState.pending = readRolloutBytes(fd, rolloutLineStart(fd, tailOffset), size);
+    } else {
+      guardState.pending = pending;
+    }
+  }
+  if (summary) {
+    const lastEvent = guardState.pending === pending ? pendingEvent : parseJsonLines(guardState.pending.toString("utf8"))[0];
+    const turnContext = (lastEvent && readTurnContext(lastEvent)) || guardState.turnContext;
+    Object.assign(summary, {
+      model: turnContext?.model ?? null,
+      effort: turnContext?.effort ?? null,
+      sandbox_mode: turnContext?.sandbox_mode ?? null,
+    });
+  }
+  return { ino, mtimeMs, size, summary, guardState, head: !title && size < ROLLOUT_HEAD_LIMIT ? head : undefined, tail };
+}
+
 function cachedRollout(file, stat, names, tracked) {
   let entry = threadSummaryCache.get(file);
-  if (!entry || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
+  const id = entry?.summary?.thread_id;
+  const needsGuardReplay = entry?.guardState.partial && needsFullGuard(
+    { ...entry.summary, thread_name: names.get(id) || entry.summary.thread_name }, entry.guardState.meta, tracked.get(id));
+  if (!rolloutCacheMatches(entry, stat) || needsGuardReplay) {
     const fd = fs.openSync(file, "r");
-    let head, tail, guardState;
     try {
-      const headBuffer = Buffer.alloc(Math.min(stat.size, 262144));
-      const headBytes = headBuffer.subarray(0, fs.readSync(fd, headBuffer, 0, headBuffer.length, 0));
-      head = headBytes.toString("utf8");
-      const tailStart = Math.max(0, stat.size - 65536);
-      const tailBuffer = Buffer.alloc(stat.size - tailStart);
-      const tailBytes = tailBuffer.subarray(0, fs.readSync(fd, tailBuffer, 0, tailBuffer.length, tailStart));
-      tail = tailBytes.toString("utf8");
-      if (tailStart > 0) tail = tail.includes("\n") ? tail.slice(tail.indexOf("\n") + 1) : "";
-      // Guard state consumes only appended bytes; metadata-only changes rebuild it.
-      const append = entry?.guardState && stat.size > entry.size;
-      guardState = append ? entry.guardState : newShadowGuard(parseJsonLines(head.split("\n", 1)[0])[0]?.payload);
-      let offset = append ? entry.size : 0;
-      while (offset < stat.size) {
-        let bytes;
-        if (offset < headBytes.length) bytes = headBytes.subarray(offset);
-        else if (offset >= tailStart) bytes = tailBytes.subarray(offset - tailStart);
-        else {
-          const buffer = Buffer.alloc(Math.min(65536, tailStart - offset));
-          bytes = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, offset));
-        }
-        consumeGuardBytes(guardState, bytes);
-        offset += bytes.length;
-      }
+      entry = readRolloutEntry(fd, file, stat, names, tracked, entry);
     } finally { fs.closeSync(fd); }
-    const summary = summarizeRolloutContent(head, tail, file, stat, guardState);
-    entry = { mtimeMs: stat.mtimeMs, size: stat.size, summary, guardState };
     threadSummaryCache.set(file, entry);
     threadTimelineCache.delete(file);
+    summaryCacheDirty = true;
   }
   return entry.summary ? refreshRolloutState({ ...entry.summary, guard_alert: shadowGuardAlert(entry.guardState, tracked.get(entry.summary.thread_id)), thread_name: names.get(entry.summary.thread_id) || entry.summary.thread_name }, stat.mtimeMs) : null;
 }
 
-function listRolloutThreads({ cwd, query, limit = 150, includeAll = false, archived = false } = {}) {
+function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, archived = false } = {}) {
   const names = sessionNames();
   const tracked = new Map(loadTrackedTasks().filter((task) => task.thread_id).map((task) => [task.thread_id, task]));
   const sessionRoot = path.join(CODEX_HOME, archived ? "archived_sessions" : "sessions");
-  const files = [];
-  const walk = (dir) => {
+  function* walk(dir) {
     if (!fs.existsSync(dir)) return;
     for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, item.name);
-      if (item.isDirectory()) walk(file);
-      else if (item.isFile() && /^rollout-.*\.jsonl$/.test(item.name)) {
-        const stat = fs.statSync(file, { throwIfNoEntry: false });
-        if (stat) files.push([file, stat]);
-      }
+      if (item.isDirectory()) yield* walk(file);
+      else if (item.isFile() && /^rollout-.*\.jsonl$/.test(item.name)) yield file;
     }
-  };
-  walk(sessionRoot);
-  const present = new Set(files.map(([file]) => file));
-  for (const file of threadSummaryCache.keys()) {
-    if (file.startsWith(sessionRoot + path.sep) && !present.has(file)) { threadSummaryCache.delete(file); threadTimelineCache.delete(file); }
   }
-  files.sort((a, b) => b[1].mtimeMs - a[1].mtimeMs);
+  const present = new Set();
+  const summaries = [];
+  let sliceStarted = performance.now();
+  let processed = false;
+  for (const file of walk(sessionRoot)) {
+    try {
+      let stat = fs.statSync(file, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!rolloutCacheMatches(threadSummaryCache.get(file), stat)) {
+        if (processed && performance.now() - sliceStarted >= 4) {
+          yield;
+          sliceStarted = performance.now();
+          stat = fs.statSync(file, { throwIfNoEntry: false });
+          if (!stat) continue;
+        }
+        processed = true;
+      }
+      present.add(file);
+      const summary = cachedRollout(file, stat, names, tracked);
+      if (summary) summaries.push({ summary, mtimeMs: stat.mtimeMs });
+    } catch { continue; }
+  }
+  for (const file of threadSummaryCache.keys()) {
+    if (file.startsWith(sessionRoot + path.sep) && !present.has(file)) {
+      threadSummaryCache.delete(file);
+      threadTimelineCache.delete(file);
+      summaryCacheDirty = true;
+    }
+  }
+  scheduleSummaryCacheSave();
+  summaries.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const normCwd = cwd ? (fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd)) : null;
   const q = query?.trim().toLowerCase();
   const seen = new Map();
@@ -440,13 +844,11 @@ function listRolloutThreads({ cwd, query, limit = 150, includeAll = false, archi
   const midnight = new Date(Date.now());
   midnight.setHours(0, 0, 0, 0);
   const metrics = { total_threads: 0, today_active_threads: 0, total_input_tokens: 0, total_cached_tokens: 0, cache_hit_rate: null };
-  for (const [file, stat] of files) {
-    let summary;
-    try { summary = cachedRollout(file, stat, names, tracked); } catch { continue; }
-    if (!summary || indexedIds.has(summary.thread_id)) continue;
+  for (const { summary, mtimeMs } of summaries) {
+    if (indexedIds.has(summary.thread_id)) continue;
     indexedIds.add(summary.thread_id);
     metrics.total_threads++;
-    if (stat.mtimeMs >= midnight.getTime()) metrics.today_active_threads++;
+    if (mtimeMs >= midnight.getTime()) metrics.today_active_threads++;
     metrics.total_input_tokens += summary.token_stats?.input_tokens || 0;
     metrics.total_cached_tokens += summary.token_stats?.cached_input_tokens || 0;
     if (!includeAll && summary.is_subthread) continue;
@@ -457,11 +859,50 @@ function listRolloutThreads({ cwd, query, limit = 150, includeAll = false, archi
   if (!archived) {
     if (metrics.total_input_tokens > 0) metrics.cache_hit_rate = Math.round(metrics.total_cached_tokens * 1000 / metrics.total_input_tokens) / 10;
     sessionMetrics = metrics;
+    hasWarmSessionIndex = true;
   }
   return Array.from(seen.values()).slice(0, limit > 0 ? limit : undefined);
 }
 
-async function gitChanges(cwd) {
+function listRolloutThreads(args) {
+  const scan = scanRolloutThreads(args);
+  for (let step = scan.next(); ; step = scan.next()) {
+    if (step.done) return step.value;
+  }
+}
+
+async function listRolloutThreadsAsync(args = {}) {
+  const runScan = async () => {
+    const scan = scanRolloutThreads(args);
+    for (let step = scan.next(); ; step = scan.next()) {
+      if (step.done) return step.value;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  if (args.archived || hasWarmSessionIndex) return runScan();
+  if (warmScanPromise) {
+    // The in-flight scan may use a different query; reuse its cache when it finishes.
+    await warmScanPromise.catch(() => {});
+    return runScan();
+  }
+  warmScanPromise = new Promise((resolve) => setImmediate(resolve))
+    .then(runScan)
+    .finally(() => { warmScanPromise = undefined; });
+  return warmScanPromise;
+}
+
+function gitChanges(cwd, { force = false } = {}) {
+  const cached = gitChangesCache.get(cwd);
+  if (!force && cached && Date.now() < cached.expiresAt) return cached.result;
+  const entry = { expiresAt: Infinity, result: readGitChanges(cwd).then((result) => {
+    entry.expiresAt = Date.now() + 2500;
+    return result;
+  }) };
+  gitChangesCache.set(cwd, entry);
+  return entry.result;
+}
+
+async function readGitChanges(cwd) {
   try {
     const outputs = await Promise.all([
       execFileAsync("git", ["-c", "core.quotepath=false", "-C", cwd, "status", "--short"], { timeout: 5000 }),
@@ -475,8 +916,8 @@ async function gitChanges(cwd) {
         let [added, deleted, file] = records[i].split("\t");
         if (!file) { i++; file = records[++i]; }
         const counts = stats.get(file) || { added: 0, deleted: 0 };
-        counts.added += added === "-" ? 0 : Number(added);
-        counts.deleted += deleted === "-" ? 0 : Number(deleted);
+        counts.added = (added === "-" || counts.added === null) ? null : counts.added + Number(added);
+        counts.deleted = (deleted === "-" || counts.deleted === null) ? null : counts.deleted + Number(deleted);
         stats.set(file, counts);
       }
     }
@@ -546,12 +987,69 @@ function liveTail(threadId, status) {
   return status === "running" ? (liveLogBuffers.get(threadId) || []).slice(-20) : [];
 }
 
+const PYTHON_PROBE_SCRIPT = "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 2)";
+const WINDOWS_CMDLINE_UTF16_LIMIT = 30000;
+let pythonCommandPromise = null;
+
+function quoteWinArg(arg) {
+  const str = String(arg);
+  if (!str || /[\s"]/u.test(str)) {
+    return `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+  }
+  return str;
+}
+
+function winCmdlineUtf16Len(argv) {
+  return argv.map(quoteWinArg).join(" ").length;
+}
+
+function pythonCandidates() {
+  return process.platform === "win32"
+    ? [
+        { cmd: "python", prefixArgs: [] },
+        { cmd: "py", prefixArgs: ["-3"] },
+        { cmd: "python3", prefixArgs: [] },
+      ]
+    : [
+        { cmd: "python3", prefixArgs: [] },
+        { cmd: "python", prefixArgs: [] },
+      ];
+}
+
+function resolvePythonCommand() {
+  if (process.env.PYTHON_BIN) return Promise.resolve({ cmd: process.env.PYTHON_BIN, prefixArgs: [] });
+  if (!pythonCommandPromise) {
+    pythonCommandPromise = (async () => {
+      const candidates = pythonCandidates();
+      for (const candidate of candidates) {
+        try {
+          await execFileAsync(candidate.cmd, [...candidate.prefixArgs, "-c", PYTHON_PROBE_SCRIPT], {
+            timeout: 5000,
+            windowsHide: true,
+          });
+          return candidate;
+        } catch {}
+      }
+      pythonCommandPromise = null;
+      const tried = candidates.map((c) => [c.cmd, ...c.prefixArgs].join(" ")).join(", ");
+      throw new Error(`Python 3.9+ not found (checked ${tried}). Install Python 3.9+ or set PYTHON_BIN.`);
+    })();
+  }
+  return pythonCommandPromise;
+}
+
+async function execPython(args, options) {
+  const py = await resolvePythonCommand();
+  return execFileAsync(py.cmd, [...py.prefixArgs, ...args], options);
+}
+
 async function runCtl(args, timeoutMs = 15000) {
   let stdout;
   try {
-    ({ stdout } = await execFileAsync(process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3"), [CODEX_CTL, ...args], {
+    ({ stdout } = await execPython([CODEX_CTL, ...args], {
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
     }));
   } catch (err) {
@@ -640,11 +1138,14 @@ function taskMetadata(summary, meta) {
     status: terminal ? meta.status : activeChildren.has(summary.thread_id) && !activeChildren.get(summary.thread_id).stopped ? "running" : summary.status,
     error: terminal ? meta.error : summary.error,
     tracked: Boolean(meta),
+    local_id: meta?.local_id || null,
     thread_name: meta?.label || summary.thread_name,
     role, role_label: WORKER_ROLES[role].label,
     label: meta?.label || summary.thread_name || path.basename(summary.cwd || "") || summary.thread_id.slice(0, 8),
-    model: meta?.model,
-    sandbox: meta?.sandbox || WORKER_ROLES[role].defaultSandbox,
+    model: summary.model ?? meta?.model ?? null,
+    effort: summary.model ? summary.effort ?? null : meta?.effort ?? null,
+    originator_kind: summary.originator_kind ?? "cli",
+    sandbox: summary.sandbox_mode || meta?.sandbox || WORKER_ROLES[role].defaultSandbox,
     allowed_files: meta?.allowed_files,
     arena_id: meta?.arena_id, arena_side: meta?.arena_side, handoff_from: meta?.handoff_from,
     source_tag: meta ? "gemini" : "local",
@@ -653,14 +1154,14 @@ function taskMetadata(summary, meta) {
   };
 }
 
-async function loadTaskBoard(args) {
+async function loadTaskBoard({ includeDoctor = false, ...args } = {}) {
   let data;
   try {
     data = await buildTaskList(args);
   } catch (err) {
     data = { generated_at: Date.now(), tasks: [], projects: [], running_count: 0, total_count: 0, error: err.message };
   }
-  if (data.tasks.length === 0 || data.error) {
+  if (includeDoctor && (data.tasks.length === 0 || data.error)) {
     data.doctor_hint = "可运行 app_doctor 或 codex_ctl.py doctor --json 检查环境。";
     try {
       data.doctor = await runCtl(["doctor", "--json"]);
@@ -674,8 +1175,8 @@ async function loadTaskBoard(args) {
 }
 
 async function buildTaskList({ cwd, query, limit = 150, archived = false } = {}) {
-  const liveThreads = listRolloutThreads({ cwd, query, limit, archived, includeAll: archived });
-  if (archived) listRolloutThreads({ limit: 0 });
+  const liveThreads = await listRolloutThreadsAsync({ cwd, query, limit, archived, includeAll: archived });
+  if (archived) await listRolloutThreadsAsync({ limit: 0 });
   const tracked = loadTrackedTasks();
   const byId = new Map(tracked.filter((t) => t.thread_id).map((t) => [t.thread_id, t]));
 
@@ -700,13 +1201,16 @@ async function buildTaskList({ cwd, query, limit = 150, archived = false } = {})
       const role = t.role && WORKER_ROLES[t.role] ? t.role : "dev";
       merged.unshift({
         thread_id: t.thread_id || t.local_id,
+        local_id: t.local_id || null,
         thread_name: t.label || "新启动的 Codex 任务",
         label: t.label || "新启动的 Codex 任务",
         cwd: t.cwd || "",
-        originator: "Codex Bridge",
+        originator: "agy-codex-bridge",
+        originator_kind: "headless",
         status: t.status === "failed" ? "failed" : "running",
         error: t.error,
         model: t.model,
+        effort: t.effort,
         sandbox: t.sandbox || WORKER_ROLES[role].defaultSandbox,
         allowed_files: t.allowed_files,
         archived: false,
@@ -759,11 +1263,12 @@ async function buildTaskList({ cwd, query, limit = 150, archived = false } = {})
     projects,
     tasks: merged,
     metrics: sessionMetrics,
+    model_catalog: readModelCatalog(),
   };
 }
 
 const server = new McpServer({
-  name: "codex-bridge",
+  name: "agy-codex-bridge",
   version: "0.2.0",
 });
 
@@ -792,6 +1297,30 @@ server.registerResource(
   },
 );
 
+function hasUsableSavedSessionIndex() {
+  if (!hasSavedSummaries) return false;
+  const sessionRoot = path.join(CODEX_HOME, "sessions");
+  if (!fs.existsSync(sessionRoot)) return false;
+  let hits = 0;
+  let misses = 0;
+  const walk = (dir) => {
+    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        walk(file);
+        if (misses > 4) return;
+      } else if (item.isFile() && /^rollout-.*\.jsonl$/.test(item.name)) {
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (rolloutCacheMatches(threadSummaryCache.get(file), stat)) hits++;
+        else if (++misses > 4) return;
+      }
+    }
+  };
+  try { walk(sessionRoot); } catch { return false; }
+  return hits > 0 && misses <= 4;
+}
+
 server.registerTool(
   "open_codex_board",
   {
@@ -813,7 +1342,19 @@ server.registerTool(
     },
   },
   async (args = {}) => {
-    const data = await loadTaskBoard({ cwd: args.cwd });
+    if (!hasWarmSessionIndex && !hasUsableSavedSessionIndex()) {
+      if (!warmScanPromise) {
+        void listRolloutThreadsAsync().catch((error) => console.error("Could not prewarm the Codex session index:", error));
+      }
+      return {
+        content: [{ type: "text", text: "Codex Tasks board opening (indexing local sessions in background)..." }],
+        structuredContent: {
+          boot_loading: true, generated_at: Date.now(), tasks: [], projects: [], running_count: 0, total_count: 0,
+          metrics: null, model_catalog: readModelCatalog(), prefs: { ...prefs }, focus_thread: args.focus_thread || null, default_cwd: args.cwd || "",
+        },
+      };
+    }
+    const data = await loadTaskBoard({ cwd: args.cwd, includeDoctor: false });
     const summary = `${data.error || `Codex Tasks board ready: ${data.running_count} running, ${data.total_count} recent local threads.`} ${data.doctor_hint || ""}`.trim();
     return {
       content: [{ type: "text", text: summary }],
@@ -888,8 +1429,10 @@ server.registerTool(
       if (file.startsWith(archivedRoot) && entry.summary?.thread_id === thread_id) {
         threadSummaryCache.delete(file);
         threadTimelineCache.delete(file);
+        summaryCacheDirty = true;
       }
     }
+    scheduleSummaryCacheSave();
     return { content: [{ type: "text", text: `Restored ${thread_id}` }], structuredContent: { status: "unarchived", thread_id } };
   },
 );
@@ -942,7 +1485,7 @@ server.registerTool(
 server.registerTool(
   "app_doctor",
   {
-    title: "Check Codex Bridge Environment",
+    title: "Check agy-codex-bridge Environment",
     description: "App-only tool to check Codex, login, sessions, Python and kqueue availability.",
     inputSchema: {},
     _meta: { ui: { visibility: ["app"] } },
@@ -956,11 +1499,12 @@ server.registerTool(
   },
 );
 
-async function readThreadTimeline(thread_id, limit = 40) {
-  let threads = listRolloutThreads({ limit: 0, includeAll: true });
+async function readThreadTimeline(thread_id, limit = 40, { refreshGit = false } = {}) {
+  let threads = await listRolloutThreadsAsync({ limit: 0, includeAll: true });
   const matches = (t) => t.thread_id === thread_id || t.thread_name === thread_id || t.thread_id.startsWith(thread_id) || t.thread_name.toLowerCase().includes(thread_id.toLowerCase());
   if (thread_id !== "latest" && !threads.some(matches)) {
-    threads = listRolloutThreads({ limit: 0, includeAll: true, archived: true }).map((t) => ({ ...t, archived: true }));
+    const archived = await listRolloutThreadsAsync({ limit: 0, includeAll: true, archived: true });
+    threads = archived.map((t) => ({ ...t, archived: true }));
   }
   const tracked = loadTrackedTasks();
   const exact = threads.find((t) => t.thread_id === thread_id || t.thread_name === thread_id);
@@ -971,34 +1515,37 @@ async function readThreadTimeline(thread_id, limit = 40) {
     if (!pending) throw new Error(`Thread '${thread_id}' not found or ambiguous`);
     const status = pending.status === "spawning" ? "running" : pending.status;
     const id = pending.thread_id || pending.local_id;
-    return { ...pending, ...taskMetadata({ ...pending, thread_id: id, status }, pending), thread_id: id, timeline: [], changed_files: [], guard_alert: null, live_tail: liveTail(id, status) };
+    return { ...pending, ...taskMetadata({ ...pending, thread_id: id, status, originator_kind: "headless" }, pending), thread_id: id, timeline: [], changed_files: [], guard_alert: null, live_tail: liveTail(id, status) };
   }
+  const gitPromise = gitChanges(summary.cwd, { force: refreshGit });
   const file = summary.rollout_path;
-  const { mtimeMs, size } = threadSummaryCache.get(file);
+  const { mtimeMs, size, guardState } = threadSummaryCache.get(file);
   let cached = threadTimelineCache.get(file);
   if (!cached || cached.mtimeMs !== mtimeMs || cached.size !== size) {
     cached = { mtimeMs, size, timelines: new Map() };
     threadTimelineCache.set(file, cached);
   }
-  if (!cached.timelines.has(limit)) {
-    let timeline;
+  let timelinePromise = cached.timelines.get(limit);
+  if (!timelinePromise) {
     if (summary.archived) {
       // The CLI resolver only searches sessions; reuse its parser with the located archive path.
       const script = "import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; print(json.dumps(codex_ctl.read_thread_timeline(sys.argv[2],limit=int(sys.argv[3])),ensure_ascii=False))";
-      const { stdout } = await execFileAsync(process.env.PYTHON_BIN || (process.platform === "win32" ? "python" : "python3"),
-        ["-c", script, path.dirname(CODEX_CTL), file, String(limit)], { timeout: 15000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
-      timeline = JSON.parse(stdout);
-    } else timeline = await runCtl(["timeline", "--thread", summary.thread_id, "--limit", String(limit), "--json"]);
-    cached.timelines.set(limit, { ...timeline, status: timeline.status === "stale" ? "running" : timeline.status });
+      timelinePromise = execPython(
+        ["-c", script, path.dirname(CODEX_CTL), file, String(limit)],
+        { timeout: 15000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } })
+        .then(({ stdout }) => JSON.parse(stdout));
+    } else timelinePromise = runCtl(["timeline", "--thread", summary.thread_id, "--limit", String(limit), "--json"]);
   }
+  const [timeline, git] = await Promise.all([timelinePromise, gitPromise]);
+  cached.timelines.set(limit, { ...timeline, status: timeline.status === "stale" ? "running" : timeline.status });
   const meta = tracked.find((task) => task.thread_id === summary.thread_id);
-  const tl = { ...refreshRolloutState({ ...summary, ...cached.timelines.get(limit), thread_name: summary.thread_name }, mtimeMs), ...await gitChanges(summary.cwd) };
-  Object.assign(tl, taskMetadata({ ...tl, archived: summary.archived }, meta));
-  tl.guard_alert = shadowGuardAlert(threadSummaryCache.get(file).guardState, { ...meta, role: tl.role });
+  const tl = { ...refreshRolloutState({ ...summary, ...cached.timelines.get(limit), thread_name: summary.thread_name }, mtimeMs), ...git };
+  Object.assign(tl, taskMetadata({ ...summary, status: tl.status }, meta));
+  tl.guard_alert = shadowGuardAlert(guardState, { ...meta, role: tl.role });
   const files = parseGitFiles(tl.cwd, tl.git_status).map((file) => ({
     ...file,
-    added: tl.git_numstat?.[file.rel]?.added || 0,
-    deleted: tl.git_numstat?.[file.rel]?.deleted || 0,
+    added: tl.git_numstat?.[file.rel]?.added ?? null,
+    deleted: tl.git_numstat?.[file.rel]?.deleted ?? null,
   }));
   return { ...tl, changed_files: files, live_tail: liveTail(summary.thread_id, tl.status) };
 }
@@ -1011,11 +1558,12 @@ server.registerTool(
     inputSchema: {
       thread_id: z.string().min(1),
       limit: z.number().int().min(5).max(100).optional(),
+      refresh_git: z.boolean().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  async ({ thread_id, limit = 40 }) => {
-    const out = await readThreadTimeline(thread_id, limit);
+  async ({ thread_id, limit = 40, refresh_git = false }) => {
+    const out = await readThreadTimeline(thread_id, limit, { refreshGit: refresh_git });
     return {
       content: [{ type: "text", text: `${out.status} (${(out.timeline || []).length} events)` }],
       structuredContent: out,
@@ -1038,6 +1586,7 @@ server.registerTool(
     const args = ["diff", "--thread", thread_id, "--json"];
     if (file) args.push("--file", file);
     const data = await runCtl(args);
+    gitChangesCache.delete(data.cwd);
     return {
       content: [{ type: "text", text: data.diff || "No changes." }],
       structuredContent: data,
@@ -1059,6 +1608,7 @@ server.registerTool(
     if (!worker.stopped) {
       if (!worker.child.kill("SIGINT")) throw new Error("Codex 进程已退出，无法发送停止信号。");
       worker.stopped = true;
+      gitChangesCache.delete(worker.cwd);
       upsertTrackedTask({ local_id: worker.localId, thread_id: worker.threadId || undefined, status: "aborted" });
       worker.stopTimer = setTimeout(() => {
         if (worker.child.exitCode === null && worker.child.signalCode === null) worker.child.kill("SIGTERM");
@@ -1159,16 +1709,18 @@ server.registerTool(
       thread_id: z.string().min(1),
       message: z.string().min(1),
       resume: z.boolean().optional(),
+      model: z.string().min(1).optional(),
+      effort: z.enum(VALID_EFFORTS).optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  async ({ thread_id, message, resume = true }) => {
+  async ({ thread_id, message, resume = true, model, effort }) => {
     const threads = listRolloutThreads({ limit: 0, includeAll: true });
     const summary = threads.find((t) => t.thread_id === thread_id);
     const meta = loadTrackedTasks().find((t) => t.thread_id === thread_id);
     if (!summary && !meta) throw new Error(`Thread '${thread_id}' not found`);
     const role = inferRole(summary || meta, meta);
-    const sandbox = meta?.sandbox || WORKER_ROLES[role].defaultSandbox;
+    const sandbox = summary?.sandbox_mode || meta?.sandbox || WORKER_ROLES[role].defaultSandbox;
     const allowed_files = meta?.allowed_files;
     const boardMessage = `[From Antigravity Codex Board]\n${WORKER_ROLES[role].instruction}\n${allowed_files?.length ? `只允许修改以下文件：\n${allowed_files.map((file) => `- ${file}`).join("\n")}\n` : ""}\n${message}`;
     let res;
@@ -1183,20 +1735,44 @@ server.registerTool(
         command = process.execPath;
         args.unshift(launcher);
       }
-      const { stdout, stderr } = await execFileAsync(command, args, { timeout: 20000, windowsHide: true });
+      const cmdLen = winCmdlineUtf16Len([command, ...args]);
+      if (process.platform === "win32" && cmdLen > WINDOWS_CMDLINE_UTF16_LIMIT) {
+        throw new Error(`message_too_long: Windows 下队列命令行长度超过安全上限（${cmdLen} > ${WINDOWS_CMDLINE_UTF16_LIMIT} UTF-16 单元），请缩短消息或使用无头会话/接力（通过 stdin 传递）。`);
+      }
+      let stdout, stderr;
+      try {
+        ({ stdout, stderr } = await execFileAsync(command, args, { timeout: 20000, windowsHide: true }));
+      } catch (err) {
+        if (err?.code === "E2BIG" || err?.code === "ENAMETOOLONG") {
+          throw new Error(`message_too_long: 队列命令行超出系统长度限制，请缩短消息或使用无头会话/接力（通过 stdin 传递）。`, { cause: err });
+        }
+        throw err;
+      }
       const output = `${stdout}\n${stderr}`;
       needsResume = resume && !activeChildren.has(thread_id) && /warning[\s\S]*(?:resume|daemon|not running)|failed to resume|no active session/i.test(output);
-      res = { status: "queued", mode: "queue", thread_id, queue_output: stdout.trim() };
+      res = { status: "queued", mode: "queue", thread_id, queue_output: stdout.trim(),
+        ...(model || effort ? {
+          override_applied: false,
+          model_note: "Queued messages use the thread's active model/effort; switch inside the running session or use Handoff.",
+          model_note_code: "queued_override_not_applied",
+        } : {}) };
     }
     if (needsResume) {
       const worker = await spawnCodexWorker({ cwd: summary?.cwd || meta.cwd, message, label: meta?.label || summary?.thread_name,
-        role, sandbox, allowed_files, model: meta?.model, resume_thread_id: thread_id });
-      res = { ...worker, status: "resuming", mode: "exec_resume", thread_id };
+        role, sandbox, allowed_files, model, effort, resume_thread_id: thread_id });
+      const overridePassed = Boolean(model || effort);
+      res = { ...worker, status: "resuming", mode: "exec_resume", thread_id, override_passed: overridePassed,
+        ...(overridePassed ? { override_applied: true } : {}) };
     }
+    const prevModel = summary?.model ?? meta?.model ?? null;
     upsertTrackedTask({
       thread_id,
       status: needsResume ? "running" : activeChildren.has(thread_id) ? "running" : "queued",
       role, sandbox, allowed_files,
+      ...(needsResume ? {
+        model: model ?? prevModel,
+        effort: effort ?? inheritedEffort(model, prevModel, summary?.model ? summary.effort : meta?.effort) ?? null,
+      } : {}),
       last_guidance: message.slice(0, 160),
     });
     return {
@@ -1213,11 +1789,13 @@ server.registerTool(
     description: "App-only tool to start a clean session from the latest two turns and current Git changes.",
     inputSchema: {
       thread_id: z.string().min(1), extra_instruction: z.string().optional(),
-      role: z.enum(["dev", "research", "review", "test", "ops"]).optional(), model: z.string().min(1).optional(),
+      role: z.enum(["dev", "research", "review", "test", "ops"]).optional(),
+      model: z.string().min(1).nullable().optional(),
+      effort: z.enum(VALID_EFFORTS).nullable().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  async ({ thread_id, extra_instruction, role, model }) => {
+  async ({ thread_id, extra_instruction, role, model, effort }) => {
     const detail = await readThreadTimeline(thread_id, 10000);
     const meta = loadTrackedTasks().find((t) => t.thread_id === detail.thread_id);
     const inheritedRole = role || inferRole(detail, meta);
@@ -1238,9 +1816,11 @@ server.registerTool(
       `## 当前改动文件\n${detail.git_status?.join("\n") || "暂无未提交改动，或当前目录不是 Git 仓库。"}`,
       `## 用户补充要求\n${extra_instruction?.trim() || "继续完成前序任务的未完成工作，并汇报验证结果。"}`,
     ].join("\n\n");
+    const targetModel = model ?? detail.model ?? undefined;
+    const targetEffort = effort ?? inheritedEffort(model, detail.model, detail.effort);
     return spawnTask({ cwd: detail.cwd, message: prompt, label: `${title} · 接力`, role: inheritedRole,
       sandbox: (!role || role === detail.role) ? detail.sandbox : WORKER_ROLES[inheritedRole].defaultSandbox,
-      allowed_files: meta?.allowed_files, model: model || meta?.model, handoff_from: detail.thread_id });
+      allowed_files: meta?.allowed_files, model: targetModel, effort: targetEffort, handoff_from: detail.thread_id });
   },
 );
 
@@ -1257,6 +1837,7 @@ server.registerTool(
       sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
       worktree: z.boolean().optional(),
       model: z.string().min(1).optional(),
+      effort: z.enum(VALID_EFFORTS).optional(),
       allowed_files: z.array(z.string()).optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -1292,7 +1873,8 @@ async function spawnTask(args) {
   };
 }
 
-async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, worktree = false, model, handoff_from, allowed_files, arena_id, arena_side, resume_thread_id }) {
+async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, worktree = false, model, effort, handoff_from, allowed_files, arena_id, arena_side, resume_thread_id }) {
+  if (effort !== undefined && !VALID_EFFORTS.includes(effort)) throw new Error(`Invalid effort: ${effort}`);
   const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
   if (!fs.existsSync(resolvedCwd)) {
     throw new Error(`Directory does not exist: ${resolvedCwd}`);
@@ -1309,7 +1891,7 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
     cwd: resolvedCwd,
     status: "spawning",
     prompt_preview: message.slice(0, 140),
-    model,
+    ...(!resume_thread_id ? { model, effort } : {}),
     sandbox: effectiveSandbox,
     ...(allowed_files !== undefined || allowedFiles.length ? { allowed_files: allowedFiles } : {}),
     ...(arena_id ? { arena_id, arena_side } : {}),
@@ -1323,8 +1905,9 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
     : ["exec", "--json", "--skip-git-repo-check", "-C", resolvedCwd, "-s", effectiveSandbox];
   if (worktree) cmdArgs.push("--worktree");
   if (model) cmdArgs.push("-m", model);
+  if (effort) cmdArgs.push("-c", `model_reasoning_effort="${effort}"`);
   if (resume_thread_id) cmdArgs.push(resume_thread_id);
-  cmdArgs.push(fullMsg);
+  cmdArgs.push("-");
 
   let command = codexBin;
   if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(codexBin)) {
@@ -1339,11 +1922,14 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
   }
   const child = spawn(command, cmdArgs, {
     cwd: resolvedCwd,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     detached: false,
     windowsHide: true,
   });
-  const worker = { child, localId, threadId: resume_thread_id || null, stopped: false, stopTimer: null };
+  child.stdin.on("error", () => {});
+  child.stdin.end(fullMsg, "utf8");
+  gitChangesCache.delete(resolvedCwd);
+  const worker = { child, localId, cwd: resolvedCwd, threadId: resume_thread_id || null, stopped: false, stopTimer: null };
   activeChildren.set(localId, worker);
   liveLogBuffers.set(resume_thread_id || localId, []);
   if (resume_thread_id) activeChildren.set(resume_thread_id, worker);
@@ -1397,6 +1983,7 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
   });
 
   child.on("close", (code, signal) => {
+    gitChangesCache.delete(resolvedCwd);
     if (lineBuf.trim()) consumeLine(lineBuf);
     if (stderrBuf.trim()) pushLiveLog(boundThreadId || localId, stderrBuf);
     activeChildren.delete(localId);
@@ -1501,26 +2088,27 @@ server.registerTool(
       role_a: z.enum(["dev", "research", "review", "test", "ops"]).optional(),
       role_b: z.enum(["dev", "research", "review", "test", "ops"]).optional(),
       model_a: z.string().min(1).optional(), model_b: z.string().min(1).optional(),
+      effort_a: z.enum(VALID_EFFORTS).optional(), effort_b: z.enum(VALID_EFFORTS).optional(),
       note_a: z.string().optional(), note_b: z.string().optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  async ({ cwd, prompt, title, role_a = "dev", role_b = "dev", model_a, model_b, note_a, note_b }) => {
+  async ({ cwd, prompt, title, role_a = "dev", role_b = "dev", model_a, model_b, effort_a, effort_b, note_a, note_b }) => {
     const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
     const arena_id = `arena-${Date.now().toString(36)}`;
     const prep = await runCtl(["arena-prep", "--cwd", resolvedCwd, "--arena-id", arena_id, "--json"]);
     const arena = { arena_id, title: title?.trim() || stripPreview(prompt).slice(0, 48), repo_cwd: prep.repo,
       base_branch: prep.base_branch, base_sha: prep.base_sha, prompt, status: "running", created_at: Date.now(),
       candidates: [
-        { side: "A", worktree_path: prep.worktree_a, branch_name: prep.branch_a, role: role_a, model: model_a, note: note_a },
-        { side: "B", worktree_path: prep.worktree_b, branch_name: prep.branch_b, role: role_b, model: model_b, note: note_b },
+        { side: "A", worktree_path: prep.worktree_a, branch_name: prep.branch_a, role: role_a, model: model_a, effort: effort_a, note: note_a },
+        { side: "B", worktree_path: prep.worktree_b, branch_name: prep.branch_b, role: role_b, model: model_b, effort: effort_b, note: note_b },
       ] };
     saveArenas([...loadArenas(), arena]);
     try {
       for (const candidate of arena.candidates) {
         const worker = await spawnCodexWorker({ cwd: candidate.worktree_path,
           message: `你是同题擂台 ${candidate.side} 路，请独立完成以下任务。\n\n${prompt}${candidate.note ? `\n\n本路补充要求：\n${candidate.note}` : ""}`,
-          label: `${arena.title} · ${candidate.side}`, role: candidate.role, model: candidate.model, arena_id, arena_side: candidate.side });
+          label: `${arena.title} · ${candidate.side}`, role: candidate.role, model: candidate.model, effort: candidate.effort, arena_id, arena_side: candidate.side });
         Object.assign(candidate, { local_id: worker.local_id, thread_id: null, status: "running" });
       }
     } catch (error) {
@@ -1602,10 +2190,22 @@ server.registerTool(
       const lose = action === "adopt_a" ? b : a;
       result = await runCtl(["arena-merge", "--repo", arena.repo_cwd, "--worktree", win.worktree_path, "--branch", win.branch_name,
         "--expected-branch", arena.base_branch, "--cleanup-worktree", lose.worktree_path, "--cleanup-branch", lose.branch_name, "--json"], 60000);
-      if (result.status === "conflict") return { content: [{ type: "text", text: `Merge conflict: ${(result.conflicts || []).join(", ")}` }], structuredContent: { ...result, arena_id } };
-      arena.winner_side = win.side;
+      if (result.status !== "conflict") arena.winner_side = win.side;
     }
+    for (const cwd of [arena.repo_cwd, a.worktree_path, b.worktree_path]) gitChangesCache.delete(cwd);
+    if (result.status === "conflict") return { content: [{ type: "text", text: "Merge conflict: " + (result.conflicts || []).join(", ") }], structuredContent: { ...result, arena_id } };
     arena.status = result.status;
+    if (result.cleaned === false) {
+      arena.cleaned = false;
+      arena.cleanup_errors = Array.isArray(result.cleanup_errors) ? result.cleanup_errors : [];
+      arena.remaining_worktrees = Array.isArray(result.remaining_worktrees) ? result.remaining_worktrees : [];
+      arena.remaining_branches = Array.isArray(result.remaining_branches) ? result.remaining_branches : [];
+    } else if (result.cleaned === true || action === "discard") {
+      arena.cleaned = true;
+      delete arena.cleanup_errors;
+      delete arena.remaining_worktrees;
+      delete arena.remaining_branches;
+    }
     saveArenas(loadArenas().map((entry) => entry.arena_id === arena_id ? arena : entry));
     return { content: [{ type: "text", text: `Arena ${arena.status}` }], structuredContent: { ...arena, ...result } };
   },

@@ -1,0 +1,84 @@
+name: Cross-Platform Tests
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ["24"]
+        python: ["3.12"]
+        include:
+          - os: ubuntu-latest
+            node: "20"
+            python: "3.9"
+          - os: windows-latest
+            node: "20"
+            python: "3.9"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run Python engine & installer tests
+        run: python -m unittest -q tests/test_codex_ctl.py
+      - name: Smoke-test standalone dist MCP stdio handshake (before npm ci)
+        shell: node {0}
+        run: |
+          const { spawn } = require("node:child_process");
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+          const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-board-mcp-"));
+          const child = spawn(process.execPath, [
+            path.resolve("mcp-app/dist/server.mjs"),
+            `--data_dir=${path.join(tmp, "data")}`,
+          ], {
+            stdio: ["pipe", "pipe", "pipe"],
+            env: { ...process.env, CODEX_HOME: path.join(tmp, "codex") },
+          });
+          let buf = "";
+          const timer = setTimeout(() => { child.kill(); console.error("MCP handshake timed out"); process.exit(1); }, 10000);
+          child.stdout.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop();
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line);
+              if (msg.id === 1 && msg.result?.serverInfo?.name) {
+                clearTimeout(timer);
+                child.kill();
+                fs.rmSync(tmp, { recursive: true, force: true });
+                console.log("MCP handshake OK:", msg.result.serverInfo.name);
+                process.exit(0);
+              }
+            }
+          });
+          child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+          child.stdin.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "ci", version: "1.0.0" } },
+          }) + "\n");
+      - name: Install mcp-app dev deps for Node server tests
+        run: npm --prefix mcp-app ci
+      - name: Verify prebuilt dist matches source
+        run: |
+          npm --prefix mcp-app run build:ui
+          git diff --ignore-cr-at-eol --exit-code -- mcp-app/dist/
+      - name: Run Node server cache & regression tests
+        run: node tests/test_server_cache.mjs
+      - name: Installer dry-run check
+        run: node install.mjs --dry-run

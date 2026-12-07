@@ -11,19 +11,30 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-SCRIPT_DIR = Path(__file__).resolve().parents[1] / "skills" / "codex-bridge" / "scripts"
+SCRIPT_DIR = Path(__file__).resolve().parents[1] / "skills" / "agy-codex-bridge" / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
 import codex_ctl  # noqa: E402
+
+LONG_PROMPT = ('长提示词 🚀 "双引号" & PowerShell \\path\n' * 1600)
 
 
 def write_jsonl(path: Path, records: list) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         for rec in records:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def snapshot_fixture(repo: Path, message: str, parent: bool = True) -> None:
+    """Populate temporary Git histories without invoking git commit."""
+    git = ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    tree = subprocess.check_output([*git, "write-tree"], text=True).strip()
+    parents = ["-p", "HEAD"] if parent else []
+    sha = subprocess.check_output([*git, "commit-tree", tree, *parents, "-m", message], text=True).strip()
+    subprocess.check_call([*git, "update-ref", "HEAD", sha])
 
 
 class TestCodexBridge(unittest.TestCase):
@@ -182,12 +193,12 @@ class TestCodexBridge(unittest.TestCase):
                     args.func(args)
                 run.assert_not_called()
 
-    def test_new_passes_optional_model_as_one_argument(self):
+    def test_new_passes_optional_model_and_normalized_effort_as_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             for model in (None, "gpt-5.3-codex", "custom/local-model"):
                 argv = ["new", "--cwd", tmp, "--message", "实现模型透传", "--json"]
                 if model:
-                    argv += ["--model", model]
+                    argv += ["--model", model, "--effort", "XHigh"]
                 args = codex_ctl.build_parser().parse_args(argv)
                 proc = mock.Mock(returncode=0, stdout='{"type":"thread.started","thread_id":"new-thread"}\n', stderr="")
                 with self.subTest(model=model), mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
@@ -195,10 +206,93 @@ class TestCodexBridge(unittest.TestCase):
                     self.assertEqual(args.func(args), 0)
                     command = run.call_args.args[0]
                     self.assertEqual(command[:2], ["/fake/codex", "exec"])
+                    self.assertEqual(command[-1], "-")
+                    self.assertEqual(run.call_args.kwargs["input"], "[From Antigravity Gemini]\n实现模型透传")
                     if model:
-                        self.assertEqual(command[command.index("-m") + 1], model)
+                        offset = command.index("-m")
+                        self.assertEqual(command[offset:offset + 4], ["-m", model, "-c", 'model_reasoning_effort="xhigh"'])
                     else:
                         self.assertNotIn("-m", command)
+                        self.assertNotIn("-c", command)
+
+    def test_new_streams_full_long_prompt_in_default_and_timeout_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            message_file = Path(tmp) / "prompt.txt"
+            message_file.write_bytes(LONG_PROMPT.encode("utf-8"))
+            self.assertGreater(len(LONG_PROMPT), 32767)
+            for timeout in (0, 2):
+                with self.subTest(timeout=timeout):
+                    args = codex_ctl.build_parser().parse_args([
+                        "--codex-home", tmp, "new", "--cwd", tmp, "--message-file", str(message_file),
+                        "--timeout", str(timeout), "--json",
+                    ])
+                    outcome = (True, None, "", "", 123) if timeout else (False, 0, "", "", None)
+                    with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                         mock.patch.object(codex_ctl, "_run_exec_command", return_value=outcome) as run, redirect_stdout(io.StringIO()):
+                        self.assertEqual(args.func(args), 124 if timeout else 0)
+                    argv = run.call_args.args[0]
+                    self.assertEqual(argv[-1], "-")
+                    self.assertNotIn(LONG_PROMPT, argv)
+                    self.assertEqual(run.call_args.kwargs, {
+                        "timeout": timeout,
+                        "input_text": "[From Antigravity Gemini]\n" + LONG_PROMPT,
+                    })
+
+    def test_new_worktree_verifies_resolved_cwd_on_completion_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, worktree, sessions = (root / name for name in ("repo", "worktree", "sessions"))
+            for directory in (repo, worktree, sessions):
+                directory.mkdir()
+            rollout = sessions / "rollout-worktree-thread.jsonl"
+            thread_started = '{"type":"thread.started","thread_id":"worktree-thread"}\n'
+            args = codex_ctl.build_parser().parse_args([
+                "--codex-home", tmp, "new", "--cwd", str(repo), "--worktree", "--verify-cwd", "-m", "hi", "--json",
+            ])
+            for timed_out in (False, True):
+                for source in ("context", "meta", "parent", "unavailable", "no_rollout", "no_thread"):
+                    with self.subTest(timed_out=timed_out, source=source):
+                        meta_cwd = worktree if source == "meta" else repo
+                        if source == "no_rollout":
+                            rollout.unlink(missing_ok=True)
+                        else:
+                            records = [{"type": "session_meta", "payload": {"id": "worktree-thread", "cwd": str(meta_cwd)}}]
+                            if source in ("context", "unavailable"):
+                                records.append({"type": "turn_context", "payload": {"cwd": str(worktree)}})
+                                context_cwd = worktree if source == "context" else root / "not-created"
+                                records.append({"type": "turn_context", "payload": {"cwd": str(context_cwd)}})
+                            write_jsonl(rollout, records)
+                        result = (timed_out, None if timed_out else 0, "" if source == "no_thread" else thread_started, "", 123)
+                        out = io.StringIO()
+                        with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                             mock.patch.object(codex_ctl, "_run_exec_command", return_value=result), \
+                             mock.patch.object(codex_ctl, "git_status_short", return_value=["?? worktree.txt"]) as status, \
+                             redirect_stdout(out):
+                            self.assertEqual(args.func(args), 124 if timed_out else 0)
+                        data = json.loads(out.getvalue())
+                        if source in ("context", "meta"):
+                            status.assert_called_once_with(str(worktree))
+                            self.assertEqual(data["cwd"], str(worktree))
+                            self.assertEqual(data["git_status"], ["?? worktree.txt"])
+                            self.assertNotIn("verify_cwd_note", data)
+                        else:
+                            status.assert_not_called()
+                            self.assertEqual(data["cwd"], str(repo))
+                            self.assertNotIn("git_status", data)
+                            self.assertEqual(data["verify_cwd_note"], "Worktree cwd not yet resolved; re-verify with status --thread <id> --verify-cwd once created.")
+
+    def test_new_and_send_reject_invalid_effort_before_dispatch(self):
+        for command in ("new", "send"):
+            for effort in ("extreme", '"high"', "'high'", 'high"'):
+                with self.subTest(command=command, effort=effort):
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["codex_ctl.py", command, "-m", "hi", "--effort", effort]), \
+                         mock.patch.object(codex_ctl, "find_codex_bin") as find_codex, redirect_stderr(err):
+                        with self.assertRaises(SystemExit) as raised:
+                            codex_ctl.main()
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn("argument --effort: invalid choice", err.getvalue())
+                    find_codex.assert_not_called()
 
     def test_ghost_running_only_downgrades_idle_headless_sessions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,12 +479,94 @@ class TestCodexBridge(unittest.TestCase):
 
     def test_windows_detached_resume_uses_process_group_flags(self):
         args = codex_ctl.build_parser().parse_args(["send", "--message", "continue", "--no-wait"])
-        with mock.patch.object(codex_ctl.sys, "platform", "win32"), \
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp), \
+             mock.patch.object(codex_ctl.sys, "platform", "win32"), \
              mock.patch.object(codex_ctl.subprocess, "Popen") as popen, \
              redirect_stdout(io.StringIO()):
             self.assertEqual(codex_ctl._run_exec_resume("codex.exe", {"thread_id": "thread", "cwd": os.getcwd()}, "continue", args, 0), 0)
         self.assertEqual(popen.call_args.kwargs["creationflags"], 0x200)
         self.assertNotIn("start_new_session", popen.call_args.kwargs)
+
+    def test_exec_without_timeout_pipes_input_without_temporary_files(self):
+        proc = subprocess.CompletedProcess(["codex", "exec", "-"], 0, "done", "")
+        with mock.patch.object(codex_ctl.subprocess, "run", return_value=proc) as run, \
+             mock.patch.object(tempfile, "NamedTemporaryFile") as make_temp:
+            self.assertEqual(codex_ctl._run_exec_command(proc.args, input_text=LONG_PROMPT), (False, 0, "done", "", None))
+        run.assert_called_once_with(proc.args, cwd=None, input=LONG_PROMPT, capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace")
+        make_temp.assert_not_called()
+
+    def test_exec_timeout_stdin_is_utf8_and_follows_platform_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp):
+            for timed_out in (False, True):
+                with self.subTest(timed_out=timed_out):
+                    cmd = ["codex", "exec", "-"]
+                    out_err_paths = []
+
+                    def wait(*, timeout):
+                        self.assertEqual(timeout, 2)
+                        if timed_out:
+                            raise subprocess.TimeoutExpired(cmd, timeout)
+                        return 0
+
+                    def spawn(argv, *, stdin, stdout, stderr, **kwargs):
+                        self.assertEqual(argv, cmd)
+                        self.assertEqual(stdin.read(), LONG_PROMPT.encode("utf-8"))
+                        out_err_paths.extend(Path(handle.name) for handle in (stdout, stderr))
+                        stdout.write(b"progress")
+                        stdout.flush()
+                        return mock.Mock(pid=123, wait=wait)
+
+                    with mock.patch.object(codex_ctl.subprocess, "Popen", side_effect=spawn) as popen:
+                        self.assertEqual(codex_ctl._run_exec_command(cmd, timeout=2, input_text=LONG_PROMPT),
+                                         (timed_out, None if timed_out else 0, "progress", "", 123))
+                    self.assertTrue(popen.call_args.kwargs["stdin"].closed)
+                    self.assertEqual([file.exists() for file in out_err_paths], [os.name == "nt" and timed_out] * 2)
+                    self.assertEqual([p.name for p in Path(tmp).glob("*.stdin")], [])
+                    for file in out_err_paths:
+                        file.unlink(missing_ok=True)
+            # Verify Windows delete-on-close path: real subprocess on Windows, flag verification on POSIX.
+            if os.name == "nt":
+                fh = codex_ctl._make_stdin_file("hello-win-中文")
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                    stdin=fh, stdout=subprocess.PIPE,
+                )
+                fh.close()
+                out_bytes, _ = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0)
+                self.assertEqual(out_bytes, "hello-win-中文".encode("utf-8"))
+                self.assertEqual([p.name for p in Path(tmp).glob("*.stdin")], [])
+            else:
+                opened_flags = []
+                created_paths = []
+                real_open = os.open
+                fake_temp_flag = 0x40000000
+
+                def fake_win_open(path, flags, mode=0o777):
+                    opened_flags.append(flags)
+                    created_paths.append(path)
+                    return real_open(path, flags & ~fake_temp_flag, mode)
+
+                with mock.patch.object(codex_ctl.os, "name", "nt"), \
+                     mock.patch.object(codex_ctl.os, "O_TEMPORARY", fake_temp_flag, create=True), \
+                     mock.patch.object(codex_ctl.os, "open", side_effect=fake_win_open):
+                    fh = codex_ctl._make_stdin_file("hello-win")
+                    try:
+                        self.assertEqual(fh.read(), b"hello-win")
+                    finally:
+                        fh.close()
+                for p in created_paths:
+                    Path(p).unlink(missing_ok=True)
+                self.assertEqual(len(opened_flags), 1)
+                self.assertTrue(opened_flags[0] & fake_temp_flag)
+
+    def test_emit_json_writes_utf8_even_on_cp1252_stdout(self):
+        raw = io.BytesIO()
+        wrapped = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        with mock.patch.object(sys, "stdout", wrapped):
+            codex_ctl.emit({"arena_id": "中文", "status": "prepared"}, True)
+        self.assertEqual(json.loads(raw.getvalue().decode("utf-8")), {"arena_id": "中文", "status": "prepared"})
 
     def test_default_timeouts_are_unlimited_and_positive_timeout_detaches_without_killing(self):
         parser = codex_ctl.build_parser()
@@ -403,9 +579,18 @@ class TestCodexBridge(unittest.TestCase):
             'print(json.dumps({"type": "thread.started", "thread_id": "t-keepalive"}), flush=True); '
             'time.sleep(5)'
         )
-        timed_out, rc, stdout_text, _stderr, pid = codex_ctl._run_exec_command(
-            [sys.executable, "-c", script], timeout=0.3
-        )
+        real_popen = subprocess.Popen
+        spawned = []
+
+        def track_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        with mock.patch.object(codex_ctl.subprocess, "Popen", side_effect=track_popen):
+            timed_out, rc, stdout_text, _stderr, pid = codex_ctl._run_exec_command(
+                [sys.executable, "-c", script], timeout=0.3
+            )
         try:
             self.assertTrue(timed_out)
             self.assertIsNone(rc)
@@ -413,13 +598,104 @@ class TestCodexBridge(unittest.TestCase):
             tid, _ = codex_ctl._parse_exec_jsonl_output(stdout_text)
             self.assertEqual(tid, "t-keepalive")
             # Child must still be alive (not killed on timeout)
-            os.kill(pid, 0)
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNone(spawned[0].poll())
         finally:
-            if pid:
+            for proc in spawned:
                 try:
-                    os.kill(pid, 9)
+                    proc.kill()
+                    proc.wait(timeout=5)
                 except OSError:
                     pass
+
+    def test_turn_context_model_effort_and_desktop_first_latest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            ws = str(Path(tmp) / "repo")
+            Path(ws).mkdir()
+            desktop_rollout = sessions / "rollout-desktop.jsonl"
+            write_jsonl(desktop_rollout, [
+                {"type": "session_meta", "payload": {"id": "desktop-1", "cwd": ws, "originator": "Codex Desktop"}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "xhigh"}},
+                {"type": "event_msg", "payload": {"type": "task_complete"}},
+            ])
+            headless_rollout = sessions / "rollout-headless.jsonl"
+            write_jsonl(headless_rollout, [
+                {"type": "session_meta", "payload": {"id": "headless-1", "cwd": ws, "originator": "codex_exec"}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "medium"}},
+                {"type": "event_msg", "payload": {"type": "task_complete"}},
+            ])
+            # Make headless newer than desktop to verify Desktop-First preference for --thread latest
+            now = time.time()
+            os.utime(desktop_rollout, (now - 10, now - 10))
+            os.utime(headless_rollout, (now, now))
+
+            d_info = codex_ctl.summarize_rollout(str(desktop_rollout))
+            self.assertEqual(d_info["model"], "gpt-6.2-sol")
+            self.assertEqual(d_info["effort"], "xhigh")
+            self.assertEqual(d_info["originator_kind"], "desktop")
+
+            h_info = codex_ctl.summarize_rollout(str(headless_rollout))
+            self.assertEqual(h_info["model"], "gpt-6.2-astra")
+            self.assertEqual(h_info["effort"], "medium")
+            self.assertEqual(h_info["originator_kind"], "headless")
+
+            latest = codex_ctl.resolve_thread("latest", codex_home=tmp, cwd=ws)
+            self.assertEqual(latest["thread_id"], "desktop-1")
+
+    def test_latest_model_and_effort_stay_together_in_tail_and_older_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout-long.jsonl"
+            filler = {"type": "event_msg", "payload": {"text": "字" * 46000}}
+            earlier = [
+                {"type": "session_meta", "payload": {"id": "long"}},
+                {"type": "turn_context", "payload": {"model": "old-model", "effort": "low"}},
+                filler,
+                {"type": "turn_context", "payload": {"model": "middle-model", "effort": "medium"}},
+            ]
+            for effort_fields in ({"effort": "high"}, {"effort": None}, {}):
+                for after in ([], [filler, filler]):
+                    with self.subTest(effort_fields=effort_fields, older_blocks=bool(after)):
+                        write_jsonl(rollout, earlier + [
+                            {"type": "turn_context", "payload": {"model": "latest-model", **effort_fields}},
+                            {"type": "turn_context", "payload": {"effort": "ultra"}},
+                            *after,
+                        ])
+                        if after:
+                            self.assertFalse(any(event["type"] == "turn_context"
+                                                 for event in codex_ctl.read_tail_events(str(rollout))))
+                        info = codex_ctl.summarize_rollout(str(rollout))
+                        self.assertEqual((info["model"], info["effort"]), ("latest-model", effort_fields.get("effort")))
+
+    def test_latest_searches_past_ten_headless_sessions_in_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            ws = str(Path(tmp) / "repo")
+            other = sessions / "rollout-other-desktop.jsonl"
+            write_jsonl(other, [{"type": "session_meta", "payload": {
+                "id": "other-desktop", "cwd": tmp, "originator": "Codex Desktop",
+            }}])
+            os.utime(other, (1001, 1001))
+            for index, (tid, originator) in enumerate([
+                *((f"headless-{i}", "codex_exec") for i in range(10)),
+                ("desktop", "Codex Desktop"), ("older-desktop", "CODEX-DESKTOP"),
+                ("tui", "codex_tui"), ("unknown", None),
+            ]):
+                path = sessions / f"rollout-{tid}.jsonl"
+                meta = {"id": tid, "cwd": ws}
+                if originator is not None:
+                    meta["originator"] = originator
+                write_jsonl(path, [{"type": "session_meta", "payload": meta}])
+                os.utime(path, (1000 - index, 1000 - index))
+            self.assertEqual(codex_ctl.resolve_thread("latest", tmp, ws)["thread_id"], "desktop")
+
+            (sessions / "rollout-desktop.jsonl").unlink()
+            (sessions / "rollout-older-desktop.jsonl").unlink()
+            for tid in ("tui", "unknown"):
+                self.assertEqual(codex_ctl.resolve_thread(tid, tmp)["originator_kind"], "cli")
+            self.assertEqual(codex_ctl.resolve_thread("latest", tmp, ws)["thread_id"], "headless-0")
 
     def test_context_usage_latest_event_and_window_fallback(self):
         cases = [
@@ -545,6 +821,36 @@ class TestCodexBridge(unittest.TestCase):
             self.assertEqual(res["status"], "aborted")
             self.assertEqual(res["reason"], "interrupted")
 
+    def test_watch_requires_new_turn_and_ignores_old_receipts(self):
+        def event(kind, turn_id=None, **fields):
+            return {"type": "event_msg", "payload": {"type": kind, "turn_id": turn_id, **fields}}
+
+        tool_call = {"type": "response_item", "payload": {"type": "function_call", "name": "old-tool"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout-watch.jsonl"
+            for terminal, expected in (("task_complete", "completed"), ("turn_aborted", "aborted")):
+                with self.subTest(terminal=terminal):
+                    write_jsonl(rollout, [
+                        event("task_started", "old"), event("agent_message", message="old text"), tool_call,
+                        event(terminal, "old", last_agent_message="old terminal"),
+                    ])
+                    timeout = codex_ctl.watch_rollout(str(rollout), 0, timeout_sec=0.01,
+                                                      require_task_started=True, ignore_turn_id="old")
+                    self.assertEqual(timeout["status"], "timeout")
+                    self.assertFalse(timeout["saw_task_started"])
+                    self.assertEqual((timeout["partial_reply"], timeout["tool_calls"]), ("", 0))
+                    with rollout.open("a", encoding="utf-8") as fh:
+                        for item in [
+                            event("agent_message", message="late old text"), tool_call,
+                            event("task_started", "new"), event("task_complete", "old"), event("turn_aborted", "old"),
+                            event(terminal, "new"),
+                        ]:
+                            fh.write(json.dumps(item) + "\n")
+                    result = codex_ctl.watch_rollout(str(rollout), 0, timeout_sec=1,
+                                                     require_task_started=True, ignore_turn_id="old")
+                    self.assertEqual((result["status"], result["turn_id"]), (expected, "new"))
+                    self.assertEqual((result["reply"], result["tool_calls"]), ("", 0))
+
     def test_list_threads_filters_review_and_matches_cwd(self):
         with tempfile.TemporaryDirectory() as tmp:
             sessions = Path(tmp) / "sessions" / "2026" / "11" / "27"
@@ -665,6 +971,57 @@ class TestCodexBridge(unittest.TestCase):
             self.assertEqual(events[4]["sender"], "system")
             self.assertEqual(events[4]["duration_ms"], 4200)
 
+    def test_timeline_keeps_event_and_work_group_ids_when_window_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout-sliding.jsonl"
+            user = {"type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check files"}],
+            }}
+            commentary = {"type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "phase": "commentary",
+                "content": [{"type": "output_text", "text": "Checking."}],
+            }}
+            final_answer = {"type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "Done."}],
+            }}
+            steps = [
+                {"type": "response_item", "payload": {
+                    "type": "function_call", "name": "exec_command", "arguments": json.dumps({"cmd": f"echo step-{i}"}),
+                }}
+                for i in range(85)
+            ]
+            write_jsonl(rollout, [
+                {"type": "session_meta", "payload": {"id": "sliding", "cwd": tmp}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "native-turn"}},
+                user, commentary, *steps[:78],
+            ])
+            before = codex_ctl.read_thread_timeline(str(rollout), limit=80)["timeline"]
+            self.assertEqual(before[0]["turn_id"], "native-turn")
+            with rollout.open("a", encoding="utf-8") as fh:
+                for step in steps[78:]:
+                    fh.write(json.dumps(step) + "\n")
+            after = codex_ctl.read_thread_timeline(str(rollout), limit=80)["timeline"]
+            self.assertEqual(len(after), 80)
+            self.assertTrue(all(event["kind"] == "tool" for event in after))
+            self.assertEqual(after[:73], before[-73:], "overlapping events retain their IDs and work-group membership")
+            first_group_id = before[-1]["work_group_id"]
+            self.assertTrue(first_group_id.startswith("native-turn:wg-"))
+            self.assertEqual({event["work_group_id"] for event in after}, {first_group_id})
+            self.assertEqual(len({event["event_id"] for event in after}), 80)
+
+            with rollout.open("a", encoding="utf-8") as fh:
+                for event in [final_answer, commentary, user, commentary, {"type": "event_msg", "payload": {"type": "turn_aborted"}}]:
+                    fh.write(json.dumps(event) + "\n")
+            final, second_group, next_user, next_group, aborted = codex_ctl.read_thread_timeline(str(rollout), limit=5)["timeline"]
+            self.assertNotIn("work_group_id", final)
+            self.assertTrue(second_group["work_group_id"].startswith("native-turn:wg-"))
+            self.assertNotEqual(second_group["work_group_id"], first_group_id)
+            self.assertNotEqual(next_user["turn_id"], "native-turn")
+            self.assertTrue(next_group["work_group_id"].startswith(f"{next_user['turn_id']}:wg-"))
+            self.assertNotIn("work_group_id", aborted)
+            self.assertEqual(aborted["turn_id"], next_user["turn_id"])
+
     def test_timeline_phase_native_tools_and_turn_done(self):
         with tempfile.TemporaryDirectory() as tmp:
             rollout = Path(tmp) / "rollout-native.jsonl"
@@ -689,7 +1046,7 @@ class TestCodexBridge(unittest.TestCase):
                             "type": "function_call",
                             "call_id": "c1",
                             "name": "exec_command",
-                            "arguments": json.dumps({"cmd": "sed -n '1,80p' skills/codex-bridge/scripts/codex_ctl.py"}),
+                            "arguments": json.dumps({"cmd": "sed -n '1,80p' skills/agy-codex-bridge/scripts/codex_ctl.py"}),
                         },
                     },
                     {
@@ -706,7 +1063,7 @@ class TestCodexBridge(unittest.TestCase):
                             "type": "custom_tool_call",
                             "call_id": "c2",
                             "name": "apply_patch",
-                            "input": "*** Begin Patch\n*** Update File: skills/codex-bridge/scripts/codex_ctl.py\n*** End Patch",
+                            "input": "*** Begin Patch\n*** Update File: skills/agy-codex-bridge/scripts/codex_ctl.py\n*** End Patch",
                         },
                     },
                     {
@@ -765,8 +1122,6 @@ class TestCodexBridge(unittest.TestCase):
 
 
     def test_send_routes_headless_codex_exec_to_exec_resume(self):
-        from unittest import mock
-
         self.assertTrue(codex_ctl._should_use_exec_resume({"originator": "codex_exec", "status": "idle"}))
         self.assertFalse(codex_ctl._should_use_exec_resume({"originator": "Codex Desktop", "status": "idle"}))
         self.assertTrue(codex_ctl._queue_resume_warned("", "Warning: failed to resume thread on local daemon"))
@@ -788,18 +1143,443 @@ class TestCodexBridge(unittest.TestCase):
             fake_proc = mock.Mock(returncode=0, stdout=fake_stdout, stderr="")
 
             parser = codex_ctl.build_parser()
-            args = parser.parse_args(["--codex-home", tmp, "send", "--thread", "exec-tid", "--message", "继续第2轮", "--resume", "--json"])
+            args = parser.parse_args(["--codex-home", tmp, "send", "--thread", "exec-tid", "--cwd", tmp,
+                                      "--message", "继续第2轮", "--resume", "--model", "custom/local-model",
+                                      "--effort", "ULTRA", "--json"])
 
             with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
-                 mock.patch.object(codex_ctl.subprocess, "run", return_value=fake_proc) as m_run:
+                 mock.patch.object(codex_ctl.subprocess, "run", return_value=fake_proc) as m_run, redirect_stdout(io.StringIO()):
                 rc = codex_ctl.cmd_send(args)
 
             self.assertEqual(rc, 0)
             called_cmd = m_run.call_args[0][0]
             self.assertEqual(
-                called_cmd[:8],
-                ["/fake/codex", "exec", "resume", "-c", 'sandbox_mode="workspace-write"', "--json", "--skip-git-repo-check", "exec-tid"],
+                called_cmd,
+                ["/fake/codex", "exec", "resume", "-c", 'sandbox_mode="workspace-write"', "--json",
+                 "--skip-git-repo-check", "-m", "custom/local-model", "-c", 'model_reasoning_effort="ultra"',
+                 "exec-tid", "-"],
             )
+            self.assertEqual(m_run.call_args.kwargs["input"], "[From Antigravity Gemini]\n继续第2轮")
+
+    def test_inspect_rollout_normalizes_latest_sandbox_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout-policy.jsonl"
+            for policy, expected in (
+                ({"type": "read_only"}, "read-only"),
+                ({"type": "workspace-write"}, "workspace-write"),
+                ({"type": "danger_full_access"}, "danger-full-access"),
+                ({"type": "unexpected"}, None),
+                ({"type": []}, None),
+                (None, None),
+            ):
+                with self.subTest(policy=policy):
+                    latest = {"model": "latest-model", "effort": "high"}
+                    if policy is not None:
+                        latest["sandbox_policy"] = policy
+                    write_jsonl(rollout, [
+                        {"type": "session_meta", "payload": {"id": "policy"}},
+                        {"type": "turn_context", "payload": {"model": "earlier", "sandbox_policy": {"type": "danger-full-access"}}},
+                        {"type": "turn_context", "payload": latest},
+                    ])
+                    info = codex_ctl.inspect_rollout(str(rollout))
+                    self.assertEqual((info["model"], info["effort"], info["sandbox_mode"]), ("latest-model", "high", expected))
+
+    def test_headless_send_preserves_read_only_and_verifies_cd_in_all_modes(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp):
+            sessions, worktree = Path(tmp) / "sessions", Path(tmp) / "worktree"
+            sessions.mkdir()
+            worktree.mkdir()
+            rollout = sessions / "rollout-read-only.jsonl"
+            for mode, rc in (("completed", 0), ("timeout", 124), ("detached", 0)):
+                for explicit in (False, True):
+                    with self.subTest(mode=mode, explicit=explicit):
+                        write_jsonl(rollout, [
+                            {"type": "session_meta", "payload": {"id": "read-only", "cwd": tmp, "originator": "codex_exec"}},
+                            {"type": "turn_context", "payload": {"model": "test", "sandbox_policy": {
+                                "type": "workspace-write" if explicit else "read_only",
+                            }}},
+                            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "previous"}},
+                        ])
+                        flags = ["--sandbox", "read-only"] if explicit else []
+                        if mode == "detached":
+                            flags.append("--no-wait")
+                        if mode == "timeout":
+                            flags.extend(["--timeout", "2"])
+                        args = codex_ctl.build_parser().parse_args([
+                            "--codex-home", tmp, "send", "--thread", "read-only", "--cd", str(worktree / ".." / "worktree"),
+                            "--verify-cwd", "-m", LONG_PROMPT, "--json", *flags,
+                        ])
+                        timed_out = mode == "timeout"
+                        expected_prompt = "[From Antigravity Gemini]\n" + LONG_PROMPT
+
+                        def spawn(argv, *, stdin, **kwargs):
+                            self.assertEqual(stdin.read(), expected_prompt.encode("utf-8"))
+                            return mock.Mock()
+
+                        out = io.StringIO()
+                        with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                             mock.patch.object(codex_ctl, "_run_exec_command", return_value=(timed_out, None if timed_out else 0, "", "", 123)) as run, \
+                             mock.patch.object(codex_ctl.subprocess, "Popen", side_effect=spawn) as popen, \
+                             mock.patch.object(codex_ctl, "git_status_short", return_value=["?? worktree.txt"]) as status, \
+                             redirect_stdout(out):
+                            self.assertEqual(args.func(args), rc)
+                        launch = popen if mode == "detached" else run
+                        self.assertIn('sandbox_mode="read-only"', launch.call_args.args[0])
+                        self.assertEqual(launch.call_args.kwargs["cwd"], str(worktree))
+                        self.assertEqual(launch.call_args.args[0][-2:], ["read-only", "-"])
+                        self.assertNotIn(LONG_PROMPT, launch.call_args.args[0])
+                        if mode == "detached":
+                            run.assert_not_called()
+                            stdin = popen.call_args.kwargs["stdin"]
+                            self.assertTrue(stdin.closed)
+                        else:
+                            popen.assert_not_called()
+                            self.assertEqual(run.call_args.kwargs["input_text"], expected_prompt)
+                            self.assertEqual(run.call_args.kwargs["timeout"], 2 if timed_out else 0)
+                        status.assert_called_once_with(str(worktree))
+                        data = json.loads(out.getvalue())
+                        self.assertEqual(data["status"], "resuming" if mode == "detached" else mode)
+                        self.assertEqual((data["cwd"], data["git_status"]), (str(worktree), ["?? worktree.txt"]))
+
+    def test_read_only_send_refuses_desktop_and_running_headless_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            for originator, event, kind in (
+                ("Codex Desktop", "task_complete", "desktop"),
+                ("codex_exec", "task_started", "headless"),
+            ):
+                with self.subTest(originator=originator):
+                    write_jsonl(sessions / "rollout-locked.jsonl", [
+                        {"type": "session_meta", "payload": {"id": "locked", "cwd": tmp, "originator": originator}},
+                        {"type": "event_msg", "payload": {"type": event, "turn_id": "current"}},
+                    ])
+                    args = codex_ctl.build_parser().parse_args([
+                        "--codex-home", tmp, "send", "--thread", "locked", "-m", "check", "--resume",
+                        "--sandbox", "read-only", "--cd", os.path.join(tmp, "dir", "..", "override"), "--json",
+                    ])
+                    out = io.StringIO()
+                    with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                         mock.patch.object(codex_ctl.subprocess, "run") as run, \
+                         mock.patch.object(codex_ctl.subprocess, "Popen") as popen, redirect_stdout(out):
+                        self.assertEqual(args.func(args), 2)
+                    run.assert_not_called()
+                    popen.assert_not_called()
+                    self.assertEqual(json.loads(out.getvalue()), {
+                        "status": "sandbox_not_enforced", "thread_id": "locked", "cwd": os.path.join(tmp, "override"),
+                        "sandbox": "read-only", "originator_kind": kind,
+                        "error": "codex queue cannot enforce --sandbox read-only on an active or Desktop session; "
+                                 "start a fresh `new --sandbox read-only` or wait for the headless read-only thread to become idle.",
+                    })
+
+    def test_windows_queue_limits_the_message_after_prefixing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            write_jsonl(sessions / "rollout-queue-thread.jsonl", [
+                {"type": "session_meta", "payload": {"id": "queue-thread", "cwd": tmp, "originator": "Codex Desktop"}},
+            ])
+            cases = [
+                ("fits-bmp", "文" * 24000, True, False),
+                ("emoji-surrogates-exceed-utf16", "🚀" * 17000, True, True),
+                ("quote-escaping-exceeds-utf16", '"' * 16000, True, True),
+            ]
+            for label, message, no_prefix, should_reject in cases:
+                with self.subTest(label=label):
+                    args = codex_ctl.build_parser().parse_args([
+                        "--codex-home", tmp, "send", "--thread", "queue-thread", "-m", message, "--no-wait", "--json",
+                        *(["--no-prefix"] if no_prefix else []),
+                    ])
+                    out = io.StringIO()
+                    queued = subprocess.CompletedProcess([], 0, "queued", "")
+                    with mock.patch.object(codex_ctl.sys, "platform", "win32"), \
+                         mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                         mock.patch.object(codex_ctl.subprocess, "run", return_value=queued) as run, redirect_stdout(out):
+                        self.assertEqual(args.func(args), 2 if should_reject else 0)
+                    data = json.loads(out.getvalue())
+                    if should_reject:
+                        run.assert_not_called()
+                        self.assertEqual(data["status"], "message_too_long")
+                        self.assertEqual(data["limit"], codex_ctl.WINDOWS_CMDLINE_UTF16_LIMIT)
+                        self.assertGreater(data["length"], codex_ctl.WINDOWS_CMDLINE_UTF16_LIMIT)
+                    else:
+                        self.assertEqual(run.call_args.args[0], ["/fake/codex", "queue", "--thread", "queue-thread", "--message", message])
+                        self.assertEqual(data["status"], "queued")
+            # OS-level E2BIG / WinError 206 also maps cleanly to message_too_long
+            args = codex_ctl.build_parser().parse_args([
+                "--codex-home", tmp, "send", "--thread", "queue-thread", "-m", "short", "--no-wait", "--json",
+            ])
+            out = io.StringIO()
+            with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                 mock.patch.object(codex_ctl.subprocess, "run", side_effect=OSError(codex_ctl.errno.E2BIG, "too long")), redirect_stdout(out):
+                self.assertEqual(args.func(args), 2)
+            self.assertEqual(json.loads(out.getvalue())["status"], "message_too_long")
+
+    def test_queue_send_verifies_cd_and_watches_from_pre_enqueue_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions, worktree = Path(tmp) / "sessions", Path(tmp) / "worktree"
+            sessions.mkdir()
+            worktree.mkdir()
+            rollout = sessions / "rollout-desktop-thread.jsonl"
+            for no_wait in (False, True):
+                with self.subTest(no_wait=no_wait):
+                    write_jsonl(rollout, [
+                        {"type": "session_meta", "payload": {"id": "desktop-thread", "cwd": tmp, "originator": "Codex Desktop"}},
+                        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "old"}},
+                    ])
+                    offset = rollout.stat().st_size
+
+                    def queue(*args, **kwargs):
+                        with rollout.open("a", encoding="utf-8") as fh:
+                            for kind, turn_id, reply in (("task_complete", "old", "old reply"), ("task_started", "new", None),
+                                                         ("task_complete", "new", "new reply")):
+                                fh.write(json.dumps({"type": "event_msg", "payload": {
+                                    "type": kind, "turn_id": turn_id, "last_agent_message": reply,
+                                }}) + "\n")
+                        return subprocess.CompletedProcess(args, 0, "queued", "")
+
+                    args = codex_ctl.build_parser().parse_args([
+                        "--codex-home", tmp, "send", "--thread", "desktop-thread", "--cd", str(worktree / ".." / "worktree"),
+                        "--verify-cwd", "-m", "check", "--timeout", "1", "--json", *(["--no-wait"] if no_wait else []),
+                    ])
+                    out = io.StringIO()
+                    with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                         mock.patch.object(codex_ctl.subprocess, "run", side_effect=queue) as run, \
+                         mock.patch.object(codex_ctl, "watch_rollout", wraps=codex_ctl.watch_rollout) as watch, \
+                         mock.patch.object(codex_ctl, "git_status_short", return_value=[]) as status, redirect_stdout(out):
+                        self.assertEqual(args.func(args), 0)
+                    self.assertEqual(run.call_args.args[0][-2:], ["-C", str(worktree)])
+                    status.assert_called_once_with(str(worktree))
+                    data = json.loads(out.getvalue())
+                    self.assertEqual((data["cwd"], data["git_status"]), (str(worktree), []))
+                    if no_wait:
+                        watch.assert_not_called()
+                        self.assertEqual(data["status"], "queued")
+                    else:
+                        watch.assert_called_once_with(str(rollout), start_offset=offset, timeout_sec=1,
+                                                      require_task_started=True, ignore_turn_id="old")
+                        self.assertEqual((data["status"], data["turn_id"], data["reply"]), ("completed", "new", "new reply"))
+
+    def test_status_watch_timeline_verify_latest_turn_context_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            parent = Path(tmp) / "parent-repo"
+            worktree = Path(tmp) / "wt-lane"
+            parent.mkdir()
+            worktree.mkdir()
+            rollout = sessions / "rollout-wt-thread.jsonl"
+            write_jsonl(rollout, [
+                {"type": "session_meta", "payload": {"id": "wt-thread", "cwd": str(parent), "originator": "codex_exec"}},
+                {"type": "turn_context", "payload": {"model": "test", "cwd": str(worktree)}},
+                {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "done"}},
+            ])
+            for subcmd, extra in (
+                ("status", ["--verify-cwd"]),
+                ("timeline", ["--verify-cwd"]),
+                ("watch", ["--offset", "0", "--verify-cwd"]),
+            ):
+                with self.subTest(subcmd=subcmd):
+                    args = codex_ctl.build_parser().parse_args([
+                        "--codex-home", tmp, subcmd, "--thread", "wt-thread", "--json", *extra,
+                    ])
+                    out = io.StringIO()
+                    with mock.patch.object(codex_ctl, "git_status_short", return_value=["?? wt.txt"]) as gs, \
+                         mock.patch.object(codex_ctl, "git_numstat", return_value={}), redirect_stdout(out):
+                        self.assertEqual(args.func(args), 0)
+                    gs.assert_called_once_with(str(worktree))
+                    data = json.loads(out.getvalue())
+                    self.assertEqual((data["cwd"], data["git_status"]), (str(worktree), ["?? wt.txt"]))
+
+    def test_send_rejects_nonexistent_explicit_cd_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            missing = Path(tmp) / "does-not-exist"
+            for originator in ("codex_exec", "Codex Desktop"):
+                with self.subTest(originator=originator):
+                    write_jsonl(sessions / "rollout-cd-check.jsonl", [
+                        {"type": "session_meta", "payload": {"id": "cd-check", "cwd": tmp, "originator": originator}},
+                        {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+                    ])
+                    argv = ["codex_ctl.py", "--codex-home", tmp, "send", "--thread", "cd-check",
+                            "--cd", str(missing), "-m", "hi", "--json"]
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "argv", argv), redirect_stderr(err), \
+                         mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                         mock.patch.object(codex_ctl.subprocess, "run") as run, \
+                         mock.patch.object(codex_ctl.subprocess, "Popen") as popen:
+                        self.assertEqual(codex_ctl.main(), 1)
+                    self.assertIn("--cd directory does not exist", err.getvalue())
+                    run.assert_not_called()
+                    popen.assert_not_called()
+
+    def test_watch_timeout_resume_preserves_turn_constraints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            rollout = sessions / "rollout-resume-watch.jsonl"
+            write_jsonl(rollout, [
+                {"type": "session_meta", "payload": {"id": "resume-watch", "cwd": tmp, "originator": "Codex Desktop"}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "old"}},
+            ])
+            start_off = rollout.stat().st_size
+            # First watch times out before new task_started arrives
+            timed_out = codex_ctl.watch_rollout(str(rollout), start_off, timeout_sec=0.05,
+                                                require_task_started=True, ignore_turn_id="old")
+            self.assertEqual(timed_out["status"], "timeout")
+            self.assertTrue(timed_out["require_task_started"])
+            self.assertEqual(timed_out["ignore_turn_id"], "old")
+            self.assertIsNone(timed_out["turn_id"])
+            # Old turn completes, then new turn starts and completes
+            with rollout.open("a", encoding="utf-8") as fh:
+                for kind, tid, msg in (
+                    ("task_complete", "old", "stale old reply"),
+                    ("task_started", "new-turn", None),
+                    ("task_complete", "new-turn", "fresh new reply"),
+                ):
+                    fh.write(json.dumps({"type": "event_msg", "payload": {
+                        "type": kind, "turn_id": tid, "last_agent_message": msg,
+                    }}) + "\n")
+            args = codex_ctl.build_parser().parse_args([
+                "--codex-home", tmp, "watch", "--thread", "resume-watch",
+                "--offset", str(timed_out["offset"]),
+                "--require-task-started", "--ignore-turn-id", timed_out["ignore_turn_id"],
+                "--timeout", "1", "--json",
+            ])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(args.func(args), 0)
+            resumed = json.loads(out.getvalue())
+            self.assertEqual((resumed["status"], resumed["turn_id"], resumed["reply"]),
+                             ("completed", "new-turn", "fresh new reply"))
+            # Also verify --turn-id locks onto an already-started turn after mid-turn timeout
+            mid_rollout = sessions / "rollout-mid-turn.jsonl"
+            write_jsonl(mid_rollout, [
+                {"type": "session_meta", "payload": {"id": "mid-turn", "cwd": tmp, "originator": "Codex Desktop"}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "new-turn"}},
+            ])
+            mid_off = mid_rollout.stat().st_size
+            with mid_rollout.open("a", encoding="utf-8") as fh:
+                for kind, tid, msg in (
+                    ("task_complete", "old", "stale old reply"),
+                    ("task_complete", "unrelated", "wrong turn"),
+                    ("task_complete", "new-turn", "locked turn reply"),
+                ):
+                    fh.write(json.dumps({"type": "event_msg", "payload": {
+                        "type": kind, "turn_id": tid, "last_agent_message": msg,
+                    }}) + "\n")
+            args2 = codex_ctl.build_parser().parse_args([
+                "--codex-home", tmp, "watch", "--thread", "mid-turn",
+                "--offset", str(mid_off), "--turn-id", "new-turn", "--ignore-turn-id", "old",
+                "--timeout", "1", "--json",
+            ])
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                self.assertEqual(args2.func(args2), 0)
+            resumed2 = json.loads(out2.getvalue())
+            self.assertEqual((resumed2["status"], resumed2["turn_id"], resumed2["reply"]),
+                             ("completed", "new-turn", "locked turn reply"))
+
+    def test_send_cwd_filter_matches_effective_turn_context_and_rejects_deleted_implicit_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            parent = Path(tmp) / "parent-repo"
+            worktree = Path(tmp) / "wt-lane"
+            deleted = Path(tmp) / "deleted-wt"
+            parent.mkdir()
+            worktree.mkdir()
+            write_jsonl(sessions / "rollout-wt-scope.jsonl", [
+                {"type": "session_meta", "payload": {"id": "wt-scope", "cwd": str(parent), "originator": "codex_exec"}},
+                {"type": "turn_context", "payload": {"model": "test", "cwd": str(worktree)}},
+                {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ])
+            # Filtering by parent must reject wt-scope; filtering by actual worktree must match both explicit id and latest
+            err = io.StringIO()
+            with mock.patch.object(sys, "argv", ["codex_ctl.py", "--codex-home", tmp, "send", "--cwd", str(parent),
+                                                 "--thread", "wt-scope", "-m", "hi", "--no-wait"]), redirect_stderr(err), \
+                 mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                 mock.patch.object(codex_ctl.subprocess, "Popen") as popen:
+                self.assertEqual(codex_ctl.main(), 1)
+            self.assertIn("No matching Codex session", err.getvalue())
+            popen.assert_not_called()
+            for thread_ref in ("wt-scope", "latest"):
+                with self.subTest(thread_ref=thread_ref):
+                    out = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["codex_ctl.py", "--codex-home", tmp, "send", "--cwd", str(worktree),
+                                                         "--thread", thread_ref, "-m", "hi", "--no-wait", "--json"]), \
+                         mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                         mock.patch.object(codex_ctl.subprocess, "Popen") as popen, redirect_stdout(out):
+                        self.assertEqual(codex_ctl.main(), 0)
+                    self.assertEqual(popen.call_args.kwargs["cwd"], str(worktree))
+                    self.assertEqual(json.loads(out.getvalue())["cwd"], str(worktree))
+            # Deleted implicit thread cwd must fail closed instead of falling back to os.getcwd()
+            write_jsonl(sessions / "rollout-deleted-wt.jsonl", [
+                {"type": "session_meta", "payload": {"id": "deleted-wt", "cwd": str(parent), "originator": "codex_exec"}},
+                {"type": "turn_context", "payload": {"model": "test", "cwd": str(deleted)}},
+                {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ])
+            err2 = io.StringIO()
+            with mock.patch.object(sys, "argv", ["codex_ctl.py", "--codex-home", tmp, "send",
+                                                 "--thread", "deleted-wt", "-m", "hi", "--no-wait"]), redirect_stderr(err2), \
+                 mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                 mock.patch.object(codex_ctl.subprocess, "Popen") as popen:
+                self.assertEqual(codex_ctl.main(), 1)
+            self.assertIn("Thread working directory does not exist", err2.getvalue())
+            popen.assert_not_called()
+
+    def test_watch_timeout_aligns_offset_before_partial_jsonl_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout-partial.jsonl"
+            write_jsonl(rollout, [
+                {"type": "session_meta", "payload": {"id": "partial", "cwd": tmp}},
+                {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "old"}},
+            ])
+            start_off = rollout.stat().st_size
+            started_line = json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "new-1"}}) + "\n"
+            half = len(started_line) // 2
+            with rollout.open("ab") as fh:
+                fh.write(started_line[:half].encode("utf-8"))
+            timed_out = codex_ctl.watch_rollout(str(rollout), start_off, timeout_sec=0.05,
+                                                require_task_started=True, ignore_turn_id="old")
+            self.assertEqual(timed_out["status"], "timeout")
+            self.assertEqual(timed_out["offset"], start_off)
+            self.assertTrue(timed_out["require_task_started"])
+            with rollout.open("ab") as fh:
+                fh.write(started_line[half:].encode("utf-8"))
+                fh.write((json.dumps({"type": "event_msg", "payload": {
+                    "type": "task_complete", "turn_id": "new-1", "last_agent_message": "recovered",
+                }}) + "\n").encode("utf-8"))
+            done = codex_ctl.watch_rollout(str(rollout), timed_out["offset"], timeout_sec=1,
+                                           require_task_started=timed_out["require_task_started"],
+                                           ignore_turn_id=timed_out["ignore_turn_id"])
+            self.assertEqual((done["status"], done["turn_id"], done["reply"]), ("completed", "new-1", "recovered"))
+
+    def test_send_explicit_cwd_refuses_to_dispatch_to_another_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            target = Path(tmp) / "intended-repo"
+            target.mkdir()
+            write_jsonl(sessions / "rollout-other-project.jsonl", [
+                {"type": "session_meta", "payload": {"id": "other-project", "cwd": tmp, "originator": "Codex Desktop"}},
+            ])
+            self.assertEqual(codex_ctl.resolve_thread("latest", tmp, str(target))["thread_id"], "other-project")
+            for thread in ("latest", "other-project"):
+                with self.subTest(thread=thread):
+                    argv = ["codex_ctl.py", "--codex-home", tmp, "send", "--cwd", str(target),
+                            "--thread", thread, "-m", "hi", "--no-wait"]
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "argv", argv), redirect_stderr(err), \
+                         mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                         mock.patch.object(codex_ctl.subprocess, "run") as run, \
+                         mock.patch.object(codex_ctl.subprocess, "Popen") as popen:
+                        self.assertEqual(codex_ctl.main(), 1)
+                    self.assertIn("No matching Codex session", err.getvalue())
+                    self.assertIn(os.path.realpath(target), err.getvalue())
+                    run.assert_not_called()
+                    popen.assert_not_called()
 
 
     def test_first_user_prompt_title_fallback(self):
@@ -831,7 +1611,7 @@ class TestWorkspaceChanges(unittest.TestCase):
         (self.repo / "tracked.txt").write_text("one\ntwo\n", encoding="utf-8")
         (self.repo / "binary.bin").write_bytes(b"\0old")
         self.git("add", ".")
-        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "initial")
+        snapshot_fixture(self.repo, "initial", parent=False)
         sessions = self.home / "sessions"
         sessions.mkdir()
         write_jsonl(sessions / "rollout-diff-thread.jsonl", [
@@ -906,11 +1686,57 @@ class TestWorkspaceChanges(unittest.TestCase):
         self.assertEqual(len(result["diff"]), 16000)
         self.assertTrue(result["truncated"])
 
+    def test_full_diff_includes_untracked_text_and_binary_summary(self):
+        (self.repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
+        (self.repo / "new text.txt").write_bytes(b"new contents \xff")
+        (self.repo / "new.bin").write_bytes(b"\x00hidden body")
+        outside = self.home / "outside.txt"
+        outside.write_text("outside contents", encoding="utf-8")
+        (self.repo / "outside-link").symlink_to(outside)
+        result = self.diff()
+        self.assertFalse(result["truncated"])
+        self.assertIn("+changed", result["diff"])
+        self.assertIn("new file: new text.txt\nnew contents \ufffd\n", result["diff"])
+        self.assertIn("new binary file: new.bin\n", result["diff"])
+        self.assertNotIn("hidden body", result["diff"])
+        expected_link = os.readlink(self.repo / "outside-link")
+        self.assertIn(f"new symlink: outside-link -> {expected_link}\n", result["diff"])
+        self.assertNotIn("outside contents", result["diff"])
+
+    def test_untracked_symlink_to_ignored_file_only_shows_link(self):
+        (self.repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        (self.repo / "ignored.txt").write_text("private target contents", encoding="utf-8")
+        (self.repo / "visible-link").symlink_to("ignored.txt")
+        for file in (None, "visible-link"):
+            with self.subTest(file=file):
+                result = self.diff(file)
+                self.assertIn("new symlink: visible-link -> ignored.txt\n", result["diff"])
+                self.assertNotIn("private target contents", result["diff"])
+                self.assertFalse(result["truncated"])
+
+    def test_untracked_diff_budget_counts_characters(self):
+        text = "汉" * 15000
+        (self.repo / "中文.txt").write_text(text, encoding="utf-8")
+        for file in (None, "中文.txt"):
+            with self.subTest(file=file):
+                result = self.diff(file)
+                self.assertFalse(result["truncated"])
+                self.assertEqual(result["diff"], f"new file: 中文.txt\n{text}\n")
+
+    def test_full_diff_stops_at_untracked_budget(self):
+        (self.repo / "a.txt").write_text("a" * 40000, encoding="utf-8")
+        (self.repo / "z.txt").write_text("omitted", encoding="utf-8")
+        result = self.diff()
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["diff"]), 32000)
+        self.assertTrue(result["diff"].startswith("new file: a.txt\n"))
+        self.assertNotIn("z.txt", result["diff"])
+
     def test_diff_rejects_paths_outside_workspace(self):
         outside = self.home / "outside.txt"
         outside.write_text("outside", encoding="utf-8")
-        (self.repo / "link").symlink_to(outside)
-        for file in (str(outside), "../outside.txt", "link"):
+        (self.repo / "external-dir").symlink_to(self.home, target_is_directory=True)
+        for file in (str(outside), "../outside.txt", "external-dir/outside.txt"):
             with self.subTest(file=file), self.assertRaisesRegex(ValueError, "relative path within"):
                 self.diff(file)
 
@@ -1118,14 +1944,32 @@ class TestArenaCommands(unittest.TestCase):
         (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
         (self.repo / "remove.txt").write_text("remove\n", encoding="utf-8")
         self.git("add", "-A")
-        self.git("commit", "-qm", "initial")
+        snapshot_fixture(self.repo, "initial", parent=False)
+        arena_git = codex_ctl._arena_git
+
+        def fixture_git(repo, *args, **kwargs):
+            if args[:2] == ("commit", "-m"):
+                snapshot_fixture(Path(repo), args[2])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return arena_git(repo, *args, **kwargs)
+
+        patch = mock.patch.object(codex_ctl, "_arena_git", side_effect=fixture_git)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def git(self, *args, cwd=None):
-        return subprocess.check_output(["git", "-C", str(cwd or self.repo), *args], stderr=subprocess.PIPE, text=True).strip()
+        return subprocess.check_output(["git", "-C", str(cwd or self.repo), *args],
+                                       stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace").strip()
 
     def cli(self, *args, expected=0):
-        proc = subprocess.run([sys.executable, str(SCRIPT_DIR / "codex_ctl.py"), "--codex-home", str(self.home), *args],
-                              capture_output=True, text=True)
+        argv = [str(SCRIPT_DIR / "codex_ctl.py"), "--codex-home", str(self.home), *args]
+        if args[0] == "arena-merge":
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+                rc = codex_ctl.main()
+            proc = subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+        else:
+            proc = subprocess.run([sys.executable, *argv], capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
         return proc
 
@@ -1177,7 +2021,7 @@ class TestArenaCommands(unittest.TestCase):
         (Path(arena["worktree_b"]) / "loser.txt").write_text("loser\n", encoding="utf-8")
         (self.repo / "base.txt").write_text("main\n", encoding="utf-8")
         self.git("add", "base.txt")
-        self.git("commit", "-qm", "main change")
+        snapshot_fixture(self.repo, "main change")
         main_sha = self.git("rev-parse", "HEAD")
         result = json.loads(self.cli(*self.merge_args(arena), expected=2).stdout)
         self.assertEqual(result, {"status": "conflict", "conflicts": ["base.txt"]})
@@ -1237,7 +2081,7 @@ class TestArenaCommands(unittest.TestCase):
         winner = Path(arena["worktree_a"])
         (winner / "committed.txt").write_text("winner commit\n", encoding="utf-8")
         self.git("add", "-A", cwd=winner)
-        self.git("commit", "-qm", "winner already committed", cwd=winner)
+        snapshot_fixture(winner, "winner already committed")
         winner_sha = self.git("rev-parse", "HEAD", cwd=winner)
         result = json.loads(self.cli(*self.merge_args(arena)).stdout)
         self.assertEqual(result["status"], "merged")
@@ -1403,6 +2247,8 @@ class TestArenaCommands(unittest.TestCase):
                 self.assertEqual(result["status"], "merged")
                 self.assertFalse(result["cleaned"])
                 self.assertIn("simulated cleanup failure", result["cleanup_errors"])
+                self.assertEqual(result["remaining_worktrees"], [arena["worktree_b"]] if failing_step == "worktree" else [])
+                self.assertEqual(result["remaining_branches"], [arena["branch_b"]])
                 self.assertEqual((self.repo / filename).read_text(), "merged")
                 self.assertFalse(Path(arena["worktree_a"]).exists())
                 self.cli(*self.discard_args(arena))
@@ -1424,14 +2270,14 @@ class TestInstallerPaths(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = root / "config"
-            target = config / "plugins" / "codex-bridge"
+            target = config / "plugins" / "agy-codex-bridge"
             alias = root / "alias"
             alias.symlink_to(config, target_is_directory=True)
             for nested in (False, True):
                 with self.subTest(nested=nested):
                     source = target / "nested" if nested else target
                     self.make_source(source)
-                    (target / ".codex-bridge-install.json").write_text('{"installer":"codex-bridge"}', encoding="utf-8")
+                    (target / ".agy-codex-bridge-install.json").write_text('{"installer":"agy-codex-bridge"}', encoding="utf-8")
                     proc = self.run_installer(source, alias, "--uninstall")
                     self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                     self.assertIn("Target contains source repository", proc.stderr)
@@ -1443,7 +2289,7 @@ class TestInstallerPaths(unittest.TestCase):
             source = root / "source"
             self.make_source(source)
             config = root / "config"
-            target = config / "plugins" / "codex-bridge"
+            target = config / "plugins" / "agy-codex-bridge"
             target.parent.mkdir(parents=True)
             for referent in (source, root / "missing"):
                 with self.subTest(referent=referent):
@@ -1452,6 +2298,117 @@ class TestInstallerPaths(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertFalse(os.path.lexists(target))
                     self.assertTrue((source / "install.mjs").is_file())
+
+
+class TestGlobalLatestAndArchiveScope(unittest.TestCase):
+    def test_global_latest_finds_11th_desktop_and_archive_rejects_unmatched_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            ws = str(Path(tmp) / "ws")
+            missing_ws = str(Path(tmp) / "empty-ws")
+            Path(ws).mkdir()
+            Path(missing_ws).mkdir()
+            now = time.time()
+            desktop = sessions / "rollout-desktop-11.jsonl"
+            write_jsonl(desktop, [
+                {"type": "session_meta", "payload": {"id": "desktop-11", "cwd": ws, "originator": "Codex Desktop"}},
+                {"type": "event_msg", "payload": {"type": "task_complete"}},
+            ])
+            os.utime(desktop, (now - 100, now - 100))
+            for i in range(12):
+                p = sessions / f"rollout-headless-{i}.jsonl"
+                write_jsonl(p, [
+                    {"type": "session_meta", "payload": {"id": f"headless-{i}", "cwd": ws, "originator": "codex_exec"}},
+                    {"type": "event_msg", "payload": {"type": "task_complete"}},
+                ])
+                os.utime(p, (now - i, now - i))
+
+            # Global latest (no cwd) must still find the 11th+ Desktop thread
+            self.assertEqual(codex_ctl.resolve_thread("latest", codex_home=tmp)["thread_id"], "desktop-11")
+
+            # archive with explicit unmatched --cwd must fail instead of falling back globally
+            args = codex_ctl.build_parser().parse_args(["--codex-home", tmp, "archive", "--thread", "latest", "--cwd", missing_ws])
+            with mock.patch.object(codex_ctl, "find_codex_bin", return_value="codex"):
+                with self.assertRaises(FileNotFoundError):
+                    codex_ctl.cmd_archive(args)
+
+    def test_timeline_ids_remain_stable_across_2mb_tail_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout-big.jsonl"
+            records = [
+                {"type": "session_meta", "payload": {"id": "big-1", "cwd": tmp, "originator": "codex_exec"}},
+                {"timestamp": "2026-12-04T00:00:01Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "native-turn"}},
+                {"timestamp": "2026-12-04T00:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run big work"}]}},
+            ]
+            # Write ~1.95 MiB of tool steps inside the same turn
+            pad = "x" * 1600
+            for i in range(1150):
+                records.append({
+                    "timestamp": f"2026-12-04T00:01:{i % 60:02d}Z",
+                    "type": "response_item",
+                    "payload": {"type": "function_call", "name": "exec_command", "call_id": f"cid-{i}", "arguments": json.dumps({"cmd": f"step-{i} {pad}"})},
+                })
+            write_jsonl(rollout, records)
+            self.assertLess(rollout.stat().st_size, 2048 * 1024)
+            before = codex_ctl.read_thread_timeline(str(rollout), limit=40)["timeline"]
+            target_before = next(ev for ev in before if ev["event_id"] == "call:cid-1140")
+
+            # Append enough steps to cross the 2 MiB byte window boundary so task_started & user fall before start_offset
+            with rollout.open("a", encoding="utf-8") as fh:
+                for i in range(1150, 1260):
+                    fh.write(json.dumps({
+                        "timestamp": f"2026-12-04T00:02:{i % 60:02d}Z",
+                        "type": "response_item",
+                        "payload": {"type": "function_call", "name": "exec_command", "call_id": f"cid-{i}", "arguments": json.dumps({"cmd": f"step-{i} {pad}"})},
+                    }) + "\n")
+            self.assertGreater(rollout.stat().st_size, 2048 * 1024)
+            after = codex_ctl.read_thread_timeline(str(rollout), limit=130)["timeline"]
+            target_after = next(ev for ev in after if ev["event_id"] == "call:cid-1140")
+            self.assertEqual(target_after["turn_id"], "native-turn")
+            self.assertEqual(target_after["work_group_id"], target_before["work_group_id"])
+            self.assertEqual(target_after["event_id"], target_before["event_id"])
+
+    def test_timeline_external_tool_boundary_stable_across_2mb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rollout = Path(tmp) / "rollout-ext-big.jsonl"
+            combo_text = (
+                "First prose.\n"
+                "[external_agent_tool_call: read_file]a.py[/external_agent_tool_call]\n"
+                "Second prose.\n"
+                "[external_agent_tool_call: read_file]b.py[/external_agent_tool_call]"
+            )
+            records = [
+                {"type": "session_meta", "payload": {"id": "ext-big", "cwd": tmp, "originator": "codex_exec"}},
+                {"timestamp": "2026-12-04T00:00:01Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "native-turn"}},
+                {"timestamp": "2026-12-04T00:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": combo_text}]}},
+            ]
+            pad = "y" * 1600
+            for i in range(1150):
+                records.append({
+                    "timestamp": f"2026-12-04T00:01:{i % 60:02d}Z",
+                    "type": "response_item",
+                    "payload": {"type": "function_call", "name": "exec_command", "call_id": f"ext-{i}", "arguments": json.dumps({"cmd": f"step-{i} {pad}"})},
+                })
+            write_jsonl(rollout, records)
+            self.assertLess(rollout.stat().st_size, 2048 * 1024)
+            before = codex_ctl.read_thread_timeline(str(rollout), limit=40)["timeline"]
+            target_before = next(ev for ev in before if ev["event_id"] == "call:ext-1140")
+            self.assertTrue(target_before["work_group_id"].startswith("native-turn:wg-"))
+            self.assertTrue(target_before["work_group_id"].endswith("-2"))
+
+            with rollout.open("a", encoding="utf-8") as fh:
+                for i in range(1150, 1260):
+                    fh.write(json.dumps({
+                        "timestamp": f"2026-12-04T00:02:{i % 60:02d}Z",
+                        "type": "response_item",
+                        "payload": {"type": "function_call", "name": "exec_command", "call_id": f"ext-{i}", "arguments": json.dumps({"cmd": f"step-{i} {pad}"})},
+                    }) + "\n")
+            self.assertGreater(rollout.stat().st_size, 2048 * 1024)
+            after = codex_ctl.read_thread_timeline(str(rollout), limit=130)["timeline"]
+            target_after = next(ev for ev in after if ev["event_id"] == "call:ext-1140")
+            self.assertEqual(target_after["work_group_id"], target_before["work_group_id"])
+            self.assertEqual(target_after["event_id"], target_before["event_id"])
 
 
 if __name__ == "__main__":

@@ -29,4 +29,8 @@ if [ -z "$NODE_BIN" ]; then
   exit 1
 fi
 
-exec "$NODE_BIN" "${PLUGIN_ROOT}/bin/codex-board-server.mjs" "$@"
+export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+if [ -f "${PLUGIN_ROOT}/mcp-app/dist/server.mjs" ]; then
+  exec "$NODE_BIN" "${PLUGIN_ROOT}/mcp-app/dist/server.mjs" "$@"
+fi
+exec "$NODE_BIN" "${PLUGIN_ROOT}/mcp-app/server.mjs" "$@"

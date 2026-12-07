@@ -17,8 +17,16 @@ function isSafeHref(href: string): boolean {
   const raw = href.trim();
   if (!raw || /[\x00-\x1f]/.test(raw)) return false;
   const lower = raw.toLowerCase();
-  if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("file://")) {
+  if (lower.startsWith("https://") || lower.startsWith("http://")) {
     return true;
+  }
+  if (lower.startsWith("file://")) {
+    try {
+      const u = new URL(raw);
+      return u.protocol === "file:" && (!u.hostname || u.hostname.toLowerCase() === "localhost");
+    } catch {
+      return false;
+    }
   }
   if (raw.startsWith("//") || raw.startsWith("#")) return false;
   if (raw.startsWith("/")) {

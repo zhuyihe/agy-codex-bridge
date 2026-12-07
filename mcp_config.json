@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "codex-board": {
-      "command": "bash",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/bin/codex-board-server",
+        "${PLUGIN_ROOT}/mcp-app/dist/server.mjs",
         "--data_dir=${PLUGIN_DATA}"
       ]
     }

@@ -8,16 +8,21 @@ const outDir = path.join(__dirname, "dist");
 fs.mkdirSync(outDir, { recursive: true });
 
 const jsResult = await esbuild.build({
-  entryPoints: [path.join(__dirname, "ui", "main.ts")],
+  entryPoints: [path.join(__dirname, "ui", "main.tsx")],
   bundle: true,
   format: "esm",
+  jsx: "automatic",
   minify: true,
   write: false,
   target: ["es2022"],
+  define: {
+    "process.env.NODE_ENV": '"production"',
+  },
 });
 
 const jsCode = jsResult.outputFiles[0].text;
-const cssCode = fs.readFileSync(path.join(__dirname, "ui", "style.css"), "utf8");
+const glisseCss = fs.readFileSync(path.join(__dirname, "node_modules", "glisse", "dist", "styles.css"), "utf8");
+const appCss = fs.readFileSync(path.join(__dirname, "ui", "style.css"), "utf8");
 
 const html = `<!doctype html>
 <html lang="zh-CN">
@@ -25,10 +30,22 @@ const html = `<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Codex Tasks</title>
-  <style>${cssCode}</style>
+  <style id="glisse-styles">${glisseCss}</style>
+  <style>${appCss}</style>
 </head>
 <body>
-  <div id="root"></div>
+  <div id="root">
+    <div class="boot-preload" role="status" aria-label="Loading Codex Tasks">
+      <div class="boot-emblem" aria-hidden="true">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="3"></rect>
+          <path d="M5.2 6.2 7 8 5.2 9.8M8.3 9.8h2.5"></path>
+        </svg>
+      </div>
+      <div class="boot-title">Codex Tasks</div>
+      <div class="boot-bar" aria-hidden="true"><span></span></div>
+    </div>
+  </div>
   <script type="module">${jsCode}</script>
 </body>
 </html>

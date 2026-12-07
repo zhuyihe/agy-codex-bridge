@@ -1,12 +1,15 @@
 {
-  "name": "codex-bridge",
-  "displayName": "Codex Bridge",
-  "description": "Cross-platform Codex Tasks live board with Node incremental caching, multi-role collaboration, clean-context handoff and desktop notifications; native macOS kqueue/Linux inotify watching and Windows polling fallback.",
-  "version": "0.4.0",
+  "name": "agy-codex-bridge",
+  "displayName": "agy-codex-bridge",
+  "description": "Cross-platform Gemini × Codex collaboration & Apple Liquid Glass live task board: parallel split-ownership coding, read-only review gates, Dual-Worktree Arena, Shadow Guard, clean-context handoff, and persistent incremental caching.",
+  "version": "0.5.0",
+  "author": "Yihe Zhu",
+  "homepage": "https://github.com/zhuyihe/agy-codex-bridge",
+  "repository": "https://github.com/zhuyihe/agy-codex-bridge",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "列出当前正在运行的 Codex 会话并自动绑定当前项目",
-    "把刚才定好的实现方案交给 Codex 执行，完成后告诉我结果",
-    "检查 Codex 刚才的任务状态和实际修改的文件"
+    "打开 Codex Tasks 看板，查看当前项目的 Codex 会话并准备协同工作",
+    "按契约先行、文件零重叠的方式，和 Codex 分工并行实现这个需求",
+    "派一个只读 Codex 独立审查当前改动，按 P0/P1/P2 给出 Pass/Hold 结论"
   ]
 }

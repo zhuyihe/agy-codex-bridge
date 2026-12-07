@@ -6,6 +6,30 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
+function resolvePythonCommand(windows) {
+  if (process.env.PYTHON_BIN) return { cmd: process.env.PYTHON_BIN, prefixArgs: [] };
+  const candidates = windows
+    ? [
+        { cmd: 'python', prefixArgs: [] },
+        { cmd: 'py', prefixArgs: ['-3'] },
+        { cmd: 'python3', prefixArgs: [] },
+      ]
+    : [
+        { cmd: 'python3', prefixArgs: [] },
+        { cmd: 'python', prefixArgs: [] },
+      ];
+  const probe = 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 2)';
+  for (const candidate of candidates) {
+    const res = spawnSync(candidate.cmd, [...candidate.prefixArgs, '-c', probe], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    });
+    if (!res.error && res.status === 0) return candidate;
+  }
+  return null;
+}
+
 function main() {
   const flags = new Set(process.argv.slice(2));
   for (const flag of flags) {
@@ -24,8 +48,8 @@ function main() {
   }
   root = fs.realpathSync(root);
   const configDir = path.resolve(process.env.GEMINI_CONFIG_DIR || path.join(os.homedir(), '.gemini', 'config'));
-  const target = path.join(configDir, 'plugins', 'codex-bridge');
-  const marker = '.codex-bridge-install.json';
+  const target = path.join(configDir, 'plugins', 'agy-codex-bridge');
+  const marker = '.agy-codex-bridge-install.json';
   const existing = fs.lstatSync(target, { throwIfNoEntry: false });
   // Resolve parent aliases even when the destination has not been created yet.
   // A destination link is unlinked only, so compare its location, not its referent.
@@ -45,7 +69,7 @@ function main() {
   if (existing && !existing.isSymbolicLink()) {
     const owned = existing.isDirectory()
       && fs.existsSync(path.join(target, marker))
-      && JSON.parse(fs.readFileSync(path.join(target, marker), 'utf8')).installer === 'codex-bridge';
+      && JSON.parse(fs.readFileSync(path.join(target, marker), 'utf8')).installer === 'agy-codex-bridge';
     if (!owned) throw new Error(`保留已有目录，请先移走 / Existing path preserved; move it first: ${target}`);
   }
   console.log(`插件源 / Source: ${root}`);
@@ -53,7 +77,7 @@ function main() {
   if (dryRun) {
     console.log(uninstall
       ? '预演：移除插件链接或安装副本 / Dry run: remove plugin link or managed copy'
-      : `预演：${windows ? '复制插件并使用 Windows MCP 配置' : '创建或更新软链'} / Dry run: ${windows ? 'copy plugin and select Windows MCP config' : 'create or update symlink'}`);
+      : `预演：${windows ? '复制插件（共用根 mcp_config.json）' : '创建或更新软链'} / Dry run: ${windows ? 'copy plugin (shared root mcp_config.json)' : 'create or update symlink'}`);
     if (!uninstall) console.log('预演：运行 doctor --json / Dry run: run Python environment checks');
     return;
   }
@@ -69,29 +93,26 @@ function main() {
   if (windows) {
     fs.cpSync(root, target, {
       recursive: true,
-      filter: (source) => !['.git', '__pycache__', '.DS_Store'].includes(path.basename(source)) && !source.endsWith('.pyc'),
+      filter: (source) => !['.git', '__pycache__', '.DS_Store', 'node_modules'].includes(path.basename(source)) && !source.endsWith('.pyc'),
     });
-    fs.copyFileSync(path.join(target, 'mcp_config.windows.json'), path.join(target, 'mcp_config.json'));
-    fs.rmSync(path.join(target, 'mcp_config.windows.json'));
-    fs.writeFileSync(path.join(target, marker), JSON.stringify({ installer: 'codex-bridge', source: root }) + '\n');
+    fs.writeFileSync(path.join(target, marker), JSON.stringify({ installer: 'agy-codex-bridge', source: root }) + '\n');
   } else {
     fs.symlinkSync(root, target, 'dir');
   }
   console.log('安装完成 / Installed');
 
-  const script = path.join(target, 'skills', 'codex-bridge', 'scripts', 'codex_ctl.py');
-  let doctor;
-  for (const python of windows ? ['python3', 'python'] : ['python3']) {
-    doctor = spawnSync(python, [script, 'doctor', '--json'], {
-      encoding: 'utf8', timeout: 30000,
-      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
-    });
-    if (!doctor.error && doctor.status === 0) break;
-  }
+  const script = path.join(target, 'skills', 'agy-codex-bridge', 'scripts', 'codex_ctl.py');
+  const py = resolvePythonCommand(windows);
+  const doctor = py
+    ? spawnSync(py.cmd, [...py.prefixArgs, script, 'doctor', '--json'], {
+        encoding: 'utf8', timeout: 30000, windowsHide: true,
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' },
+      })
+    : { error: new Error('Python 3.9+ not found (checked PYTHON_BIN, python, py -3, python3)'), status: 1, stdout: '', stderr: '' };
   if (doctor.error || doctor.status !== 0) {
     console.log(`安装检查未完成 / Environment check could not run: ${doctor.error?.message || doctor.stderr.trim()}`);
-    console.log('请安装 Python 3.9+ 后运行 / Install Python 3.9+ and run:');
-    console.log(`python${windows ? '' : '3'} "${script}" doctor --json`);
+    console.log('请安装 Python 3.9+（或设置 PYTHON_BIN）后运行 / Install Python 3.9+ (or set PYTHON_BIN) and run:');
+    console.log(windows ? `& python "${script}" doctor --json` : `python3 "${script}" doctor --json`);
     return;
   }
   const report = JSON.parse(doctor.stdout);

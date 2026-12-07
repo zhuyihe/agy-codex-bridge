@@ -2,7 +2,9 @@
 """Antigravity <-> Codex bridge using native kqueue/inotify or polling fallback."""
 
 import argparse
+import codecs
 import ctypes
+import errno
 import glob
 import hashlib
 import json
@@ -16,10 +18,14 @@ import struct
 import sys
 import tempfile
 import time
+from itertools import chain
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 DEFAULT_CODEX_HOME = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+ROLLOUT_TAIL_BYTES = 65536
+WINDOWS_CMDLINE_UTF16_LIMIT = 30000
 BUNDLED_CODEX_CANDIDATES = [
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
@@ -89,7 +95,7 @@ def read_first_meta(path: str) -> Dict[str, Any]:
     return {}
 
 
-def read_tail_events(path: str, max_bytes: int = 65536) -> List[Dict[str, Any]]:
+def read_tail_events(path: str, max_bytes: int = ROLLOUT_TAIL_BYTES) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     try:
         size = os.path.getsize(path)
@@ -111,6 +117,42 @@ def read_tail_events(path: str, max_bytes: int = 65536) -> List[Dict[str, Any]]:
     except Exception:
         pass
     return events
+
+
+def _older_turn_contexts(path: str, size: int) -> Iterator[Dict[str, Any]]:
+    """Read older blocks in reverse, reassembling JSONL records split by a block boundary."""
+    block_size = ROLLOUT_TAIL_BYTES
+    if size <= block_size:
+        return
+    try:
+        with open(path, "rb") as fh:
+            # Match read_tail_events' boundary, including the line it skipped.
+            fh.seek(size - block_size)
+            fh.readline()
+            end = fh.tell()
+            fragments = []
+            while end > 0:
+                start = max(0, end - block_size)
+                fh.seek(start)
+                lines = fh.read(end - start).split(b"\n")
+                end = start
+                if len(lines) == 1 and start:
+                    fragments.append(lines[0])
+                    continue
+                if fragments:
+                    lines[-1] += b"".join(reversed(fragments))
+                fragments = [lines.pop(0)] if start else []
+                for raw in reversed(lines):
+                    if b'"turn_context"' not in raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        yield obj
+    except OSError:
+        pass
 
 
 def is_review_or_subagent(meta: Dict[str, Any], last_reply: str = "") -> bool:
@@ -238,7 +280,7 @@ def parse_token_stats(payload: Dict[str, Any]) -> Optional[Dict[str, int]]:
     )}
 
 
-def summarize_rollout(path: str, session_names: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+def inspect_rollout(path: str, session_names: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
     meta = read_first_meta(path)
     thread_id = meta.get("id") or meta.get("session_id")
     if not thread_id:
@@ -257,6 +299,34 @@ def summarize_rollout(path: str, session_names: Optional[Dict[str, str]] = None)
     token_stats = None
     turn_started_at = None
     active_step = None
+    model = None
+    effort = None
+    sandbox_mode = None
+    latest_cwd = None
+    saw_context = False
+    for obj in chain(reversed(tail), _older_turn_contexts(path, st.st_size)):
+        if obj.get("type") != "turn_context":
+            continue
+        p = obj.get("payload")
+        if not isinstance(p, dict):
+            continue
+        if not saw_context:
+            policy = p.get("sandbox_policy")
+            policy_type = policy.get("type") if isinstance(policy, dict) else None
+            if isinstance(policy_type, str):
+                candidate = policy_type.replace("_", "-")
+                if candidate in ("read-only", "workspace-write", "danger-full-access"):
+                    sandbox_mode = candidate
+            saw_context = True
+        if latest_cwd is None:
+            raw_cwd = p.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                latest_cwd = raw_cwd.strip()
+        if isinstance(p.get("model"), str) and p["model"].strip():
+            model = p["model"].strip()
+            raw_effort = p.get("effort")
+            effort = (raw_effort.strip() or None) if isinstance(raw_effort, str) else None
+            break
     tool_calls: List[Tuple[str, Any]] = []
     for obj in tail:
         t = obj.get("type")
@@ -308,7 +378,6 @@ def summarize_rollout(path: str, session_names: Optional[Dict[str, str]] = None)
     resolved_name = (session_names or {}).get(str(thread_id), "")
     if not resolved_name:
         resolved_name = _extract_first_user_title(path)
-
     idle_seconds = max(0, int(time.time() - st.st_mtime))
     if status == "running" and str(meta.get("originator") or "").lower() == "codex_exec" and idle_seconds >= 1800:
         status = "stale"
@@ -339,11 +408,18 @@ def summarize_rollout(path: str, session_names: Optional[Dict[str, str]] = None)
         else:
             activities.append("unknown")
     activity_hint = "write" if "write" in activities else "test" if "test" in activities else "readonly" if activities and all(a == "readonly" for a in activities) else "none"
+    originator = meta.get("originator") or ""
+    originator_name = str(originator).lower()
+    originator_kind = "desktop" if "desktop" in originator_name else "headless" if originator_name == "codex_exec" else "cli"
     return {
         "thread_id": str(thread_id),
         "thread_name": resolved_name,
-        "cwd": meta.get("cwd") or "",
-        "originator": meta.get("originator") or "",
+        "cwd": latest_cwd or meta.get("cwd") or "",
+        "originator": originator,
+        "originator_kind": originator_kind,
+        "model": model,
+        "effort": effort,
+        "sandbox_mode": sandbox_mode,
         "cli_version": meta.get("cli_version") or "",
         "is_subthread": is_review_or_subagent(meta, last_reply),
         "status": status,
@@ -361,6 +437,14 @@ def summarize_rollout(path: str, session_names: Optional[Dict[str, str]] = None)
         "last_reply_preview": _strip_md_preview(last_reply),
         "guard_alert": detect_shadow_guard(tail),
     }
+
+
+def summarize_rollout(path: str, session_names: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    """Keep the shared Node/Python summary shape separate from CLI dispatch metadata."""
+    info = inspect_rollout(path, session_names)
+    if info is not None:
+        info.pop("sandbox_mode")
+    return info
 
 
 def list_threads(
@@ -384,7 +468,7 @@ def list_threads(
     for path in files:
         if scan_cap is not None and len(seen) >= scan_cap:
             break
-        info = summarize_rollout(path, session_names=names)
+        info = inspect_rollout(path, session_names=names)
         if not info:
             continue
         tid = info["thread_id"]
@@ -393,7 +477,7 @@ def list_threads(
         if not include_all and info["is_subthread"]:
             continue
         if norm_cwd:
-            info_cwd = os.path.realpath(info["cwd"]) if info["cwd"] and os.path.exists(info["cwd"]) else info["cwd"]
+            info_cwd = os.path.realpath(info["cwd"]) if info["cwd"] else ""
             if info_cwd != norm_cwd:
                 continue
         if q_lower:
@@ -419,7 +503,7 @@ def list_archived_threads(codex_home: str = DEFAULT_CODEX_HOME, limit: int = 30)
     )
     seen: Dict[str, Dict[str, Any]] = {}
     for path in files:
-        info = summarize_rollout(path, session_names=names)
+        info = inspect_rollout(path, session_names=names)
         if not info or info["thread_id"] in seen:
             continue
         info["archived"] = True
@@ -429,14 +513,59 @@ def list_archived_threads(codex_home: str = DEFAULT_CODEX_HOME, limit: int = 30)
     return list(seen.values())
 
 
-def resolve_thread(thread_ref: str, codex_home: str = DEFAULT_CODEX_HOME, cwd: Optional[str] = None) -> Dict[str, Any]:
+def _resolve_latest_thread(
+    codex_home: str,
+    cwd: Optional[str],
+    allow_global_fallback: bool,
+) -> Dict[str, Any]:
+    root = sessions_root(codex_home)
+    names = load_session_names(codex_home)
+    files = sorted(
+        glob.glob(os.path.join(root, "**", "rollout-*.jsonl"), recursive=True),
+        key=lambda p: os.path.getmtime(p),
+        reverse=True,
+    )
+
+    def scan(target_cwd: Optional[str]) -> Optional[Dict[str, Any]]:
+        norm_cwd = os.path.realpath(target_cwd) if target_cwd else None
+        seen_ids = set()
+        fallback: Optional[Dict[str, Any]] = None
+        for path in files:
+            info = inspect_rollout(path, session_names=names)
+            if not info or info["thread_id"] in seen_ids or info["is_subthread"]:
+                continue
+            if norm_cwd:
+                info_cwd = os.path.realpath(info["cwd"]) if info["cwd"] else ""
+                if not info_cwd or info_cwd != norm_cwd:
+                    continue
+            seen_ids.add(info["thread_id"])
+            if info["originator_kind"] == "desktop":
+                return info
+            if fallback is None:
+                fallback = info
+        return fallback
+
+    hit = scan(cwd)
+    if hit is None and cwd and allow_global_fallback:
+        hit = scan(None)
+    if hit is None:
+        if cwd and not allow_global_fallback:
+            raise FileNotFoundError(f"No matching Codex sessions for --cwd {cwd}")
+        raise FileNotFoundError(f"No rollout files found under {root}")
+    return hit
+
+
+def resolve_thread(
+    thread_ref: str, codex_home: str = DEFAULT_CODEX_HOME, cwd: Optional[str] = None,
+    allow_global_fallback: bool = True,
+) -> Dict[str, Any]:
+    strict_cwd = os.path.realpath(cwd) if cwd is not None and not allow_global_fallback else None
+    cwd = strict_cwd or cwd
     if thread_ref == "latest":
-        matches = list_threads(codex_home=codex_home, cwd_filter=cwd, include_all=False, limit=1)
-        if not matches and cwd:
-            matches = list_threads(codex_home=codex_home, cwd_filter=None, include_all=False, limit=1)
-        if not matches:
-            raise FileNotFoundError(f"No rollout files found under {sessions_root(codex_home)}")
-        return matches[0]
+        return _resolve_latest_thread(codex_home, cwd, allow_global_fallback)
+
+    def in_scope(thread: Dict[str, Any]) -> bool:
+        return strict_cwd is None or bool(thread["cwd"] and os.path.realpath(thread["cwd"]) == strict_cwd)
 
     names = load_session_names(codex_home)
     root = sessions_root(codex_home)
@@ -447,12 +576,12 @@ def resolve_thread(thread_ref: str, codex_home: str = DEFAULT_CODEX_HOME, cwd: O
         reverse=True,
     )
     for path in candidates:
-        info = summarize_rollout(path, session_names=names)
-        if info and (info["thread_id"] == thread_ref or info["thread_id"].startswith(thread_ref)):
+        info = inspect_rollout(path, session_names=names)
+        if info and info["thread_id"].startswith(thread_ref) and in_scope(info):
             return info
 
     # 2. Match by exact/fuzzy thread_name or UUID prefix across recent threads
-    all_threads = list_threads(codex_home=codex_home, include_all=True, limit=200)
+    all_threads = list_threads(codex_home=codex_home, cwd_filter=strict_cwd, include_all=True, limit=200)
     exact_hits = [
         t for t in all_threads
         if t["thread_id"] == thread_ref or t.get("thread_name") == thread_ref
@@ -470,7 +599,7 @@ def resolve_thread(thread_ref: str, codex_home: str = DEFAULT_CODEX_HOME, cwd: O
     if len(fuzzy_hits) > 1:
         preview = ", ".join(f"{t['thread_id'][:8]}({t.get('thread_name') or t['cwd']})" for t in fuzzy_hits[:5])
         raise ValueError(f"Ambiguous thread '{thread_ref}' matched {len(fuzzy_hits)} threads: {preview}")
-    archived = list_archived_threads(codex_home, limit=0)
+    archived = [t for t in list_archived_threads(codex_home, limit=0) if in_scope(t)]
     exact_hits = [t for t in archived if t["thread_id"] == thread_ref or t.get("thread_name") == thread_ref]
     if len(exact_hits) == 1:
         return exact_hits[0]
@@ -480,6 +609,8 @@ def resolve_thread(thread_ref: str, codex_home: str = DEFAULT_CODEX_HOME, cwd: O
         return fuzzy_hits[0]
     if len(fuzzy_hits) > 1:
         raise ValueError(f"Ambiguous archived thread '{thread_ref}' matched {len(fuzzy_hits)} threads")
+    if strict_cwd:
+        raise FileNotFoundError(f"No matching Codex session '{thread_ref}' for --cwd {cwd}")
     raise FileNotFoundError(f"Thread '{thread_ref}' not found under {root} or archived_sessions")
 
 
@@ -524,16 +655,26 @@ def git_numstat(cwd: str) -> Dict[str, Dict[str, int]]:
     return stats
 
 
+def _workspace_diff_path(root: Path, rel: str) -> Path:
+    path = Path(rel)
+    if path.anchor or ".." in path.parts:
+        raise ValueError("--file must be a relative path within the thread workspace")
+    parent = root
+    for part in path.parts[:-1]:
+        parent /= part
+        if parent.is_symlink() and not parent.resolve().is_relative_to(root):
+            raise ValueError("--file must be a relative path within the thread workspace")
+    return root / path
+
+
 def cmd_diff(args: argparse.Namespace) -> int:
     info = resolve_thread(args.thread, codex_home=args.codex_home)
     cwd = info["cwd"]
     file = args.file
+    root = Path(cwd).resolve()
     if file:
-        root = Path(cwd).resolve()
-        target = (root / file).resolve()
-        if Path(file).is_absolute() or not target.is_relative_to(root):
-            raise ValueError("--file must be a relative path within the thread workspace")
         file = os.path.normpath(file)
+        requested_path = _workspace_diff_path(root, file)
 
     limit = 16000 if file else 32000
     parts = []
@@ -542,17 +683,53 @@ def cmd_diff(args: argparse.Namespace) -> int:
             ["git", "--literal-pathspecs", "-C", cwd, "diff", *extra, "--relative", "--no-ext-diff", "--no-color", "--", *([file] if file else [])],
             stderr=subprocess.PIPE, timeout=5, text=True, encoding="utf-8", errors="replace",
         ))
-    if file:
+    remaining = limit - sum(map(len, parts))
+    truncated = remaining < 0
+    if remaining >= 0:
         untracked = subprocess.check_output(
-            ["git", "--literal-pathspecs", "-C", cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", file],
+            ["git", "--literal-pathspecs", "-C", cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", *([file] if file else [])],
             stderr=subprocess.PIPE, timeout=5, text=True, encoding="utf-8", errors="replace",
         ).split("\0")
-        if file in untracked:
-            with open(target, "r", encoding="utf-8", errors="replace") as fh:
-                parts.append(f"new file: {file}\n" + fh.read(limit + 1))
+        for rel in filter(None, untracked):
+            if file and rel != file:
+                continue
+            try:
+                raw_target = requested_path if file else _workspace_diff_path(root, rel)
+                if raw_target.is_symlink():
+                    entry = f"new symlink: {rel} -> {os.readlink(raw_target)}\n"
+                else:
+                    target = raw_target.resolve()
+                    if not target.is_relative_to(root) or not target.is_file():
+                        continue
+                    if remaining == 0:
+                        truncated = True
+                        break
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    chunks = [f"new file: {rel}\n"]
+                    length = len(chunks[0])
+                    with target.open("rb") as fh:
+                        while True:
+                            data = fh.read(8192)
+                            if b"\x00" in data:
+                                chunks = [f"new binary file: {rel}\n"]
+                                break
+                            text = decoder.decode(data, final=not data)
+                            chunks.append(text)
+                            length += len(text)
+                            if not data or length > remaining:
+                                chunks.append("\n")
+                                break
+                    entry = "".join(chunks)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            parts.append(entry[:remaining])
+            if len(entry) > remaining:
+                truncated = True
+                break
+            remaining -= len(entry)
     diff = "".join(parts)
     emit({"thread_id": info["thread_id"], "cwd": cwd, "file": file,
-          "diff": diff[:limit], "truncated": len(diff) > limit}, args.json)
+          "diff": diff[:limit], "truncated": truncated or len(diff) > limit}, args.json)
     return 0
 
 
@@ -587,11 +764,33 @@ def _parse_new_lines(
                 state["tool_calls"] += 1
         elif t == "event_msg":
             pt = p.get("type")
+            event_turn_id = p.get("turn_id")
+            ignored = state.get("ignore_turn_id")
+            expected = state.get("expected_turn_id")
+            if pt == "task_started":
+                if expected:
+                    continue
+                if state.get("require_task_started"):
+                    if not state["saw_task_started"] and (not ignored or event_turn_id != ignored):
+                        state.update(saw_task_started=True, turn_id=event_turn_id, last_assistant_text="", tool_calls=0)
+                    continue
+                if ignored and event_turn_id == ignored:
+                    continue
+                state["saw_task_started"] = True
+                state["turn_id"] = event_turn_id or state["turn_id"]
+                continue
+            if pt in ("task_complete", "turn_aborted"):
+                if ignored and event_turn_id == ignored:
+                    state.update(last_assistant_text="", tool_calls=0)
+                    continue
+                if state.get("require_task_started") and not state["saw_task_started"]:
+                    state.update(last_assistant_text="", tool_calls=0)
+                    continue
+                locked_turn = expected or (state["turn_id"] if state.get("require_task_started") else None)
+                if locked_turn and event_turn_id and locked_turn != event_turn_id:
+                    continue
             if pt == "agent_message" and isinstance(p.get("message"), str) and p["message"]:
                 state["last_assistant_text"] = p["message"]
-            elif pt == "task_started":
-                state["saw_task_started"] = True
-                state["turn_id"] = p.get("turn_id") or state["turn_id"]
             elif pt == "task_complete":
                 reply = p.get("last_agent_message") or state["last_assistant_text"] or ""
                 return buf, {
@@ -680,16 +879,23 @@ def watch_rollout(
     rollout_path: str,
     start_offset: int,
     timeout_sec: float = 0.0,
+    *,
+    require_task_started: bool = False,
+    ignore_turn_id: Optional[str] = None,
+    expected_turn_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Watch with kqueue/inotify, or an explicit polling fallback."""
     deadline = (time.monotonic() + timeout_sec) if timeout_sec and timeout_sec > 0 else None
     state: Dict[str, Any] = {
-        "saw_task_started": False,
-        "turn_id": None,
+        "saw_task_started": bool(expected_turn_id),
+        "require_task_started": bool(require_task_started and not expected_turn_id),
+        "ignore_turn_id": ignore_turn_id,
+        "expected_turn_id": expected_turn_id,
+        "turn_id": expected_turn_id,
         "last_assistant_text": "",
         "tool_calls": 0,
     }
-    buf = ""
+    raw_buf = b""
     offset = start_offset
 
     fd = os.open(rollout_path, os.O_RDONLY)
@@ -699,18 +905,20 @@ def watch_rollout(
         os.lseek(fd, offset, os.SEEK_SET)
 
         def drain() -> Optional[Dict[str, Any]]:
-            nonlocal buf, offset
+            nonlocal raw_buf, offset
             while True:
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
-                offset += len(chunk)
-                buf += chunk.decode("utf-8", errors="replace")
-                buf, done = _parse_new_lines(buf, state)
-                if done is not None:
-                    done["offset"] = offset
-                    done["watch_mode"] = watcher.mode
-                    return done
+                raw_buf += chunk
+                while b"\n" in raw_buf:
+                    raw_line, raw_buf = raw_buf.split(b"\n", 1)
+                    offset += len(raw_line) + 1
+                    _, done = _parse_new_lines(raw_line.decode("utf-8", errors="replace") + "\n", state)
+                    if done is not None:
+                        done["offset"] = offset
+                        done["watch_mode"] = watcher.mode
+                        return done
             return None
 
         # Register the watcher before draining so writes cannot be missed.
@@ -726,6 +934,8 @@ def watch_rollout(
                         "status": "timeout",
                         "still_running": True,
                         "saw_task_started": state["saw_task_started"],
+                        "require_task_started": bool(state["require_task_started"] and not state["saw_task_started"]),
+                        "ignore_turn_id": ignore_turn_id,
                         "turn_id": state["turn_id"],
                         "partial_reply": state["last_assistant_text"],
                         "tool_calls": state["tool_calls"],
@@ -741,7 +951,7 @@ def watch_rollout(
                 os.close(fd)
                 fd = os.open(rollout_path, os.O_RDONLY)
                 offset = 0
-                buf = ""
+                raw_buf = b""
                 watcher = _RolloutWatcher(rollout_path, fd)
 
             done = drain()
@@ -755,7 +965,16 @@ def watch_rollout(
 
 def emit(data: Any, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.flush()
+            sys.stdout.buffer.write(payload.encode("utf-8"))
+            sys.stdout.buffer.flush()
+        else:
+            try:
+                sys.stdout.write(payload)
+            except UnicodeEncodeError:
+                sys.stdout.write(json.dumps(data, ensure_ascii=True, indent=2) + "\n")
         return
     if isinstance(data, list):
         if not data:
@@ -763,7 +982,8 @@ def emit(data: Any, as_json: bool) -> None:
             return
         for t in data:
             title = f"  \"{t['thread_name']}\"" if t.get("thread_name") else ""
-            print(f"{t['thread_id']}  [{t['status']}]{title}  {t['cwd']}  ({t['originator']})")
+            runtime_bits = [b for b in (t.get("originator"), t.get("model"), t.get("effort")) if b]
+            print(f"{t['thread_id']}  [{t['status']}]{title}  {t['cwd']}  ({' · '.join(runtime_bits)})")
             if t.get("last_reply_preview"):
                 print(f"  last: {t['last_reply_preview']}")
     elif isinstance(data, dict):
@@ -791,29 +1011,73 @@ def cmd_archived(args: argparse.Namespace) -> int:
     return 0
 
 
+def _safe_unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _win_cmdline_utf16_len(argv: List[str]) -> int:
+    return len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2
+
+
+def _make_stdin_file(input_text: str):
+    if os.name == "nt" and hasattr(os, "O_TEMPORARY"):
+        tmp_dir = tempfile.gettempdir()
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | os.O_TEMPORARY
+        for _ in range(32):
+            path = os.path.join(tmp_dir, f"codex-exec-{os.getpid()}-{os.urandom(8).hex()}.stdin")
+            try:
+                fd = os.open(path, flags, 0o600)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError("Could not allocate temporary stdin file")
+        fh = os.fdopen(fd, "w+b")
+    else:
+        fh = tempfile.TemporaryFile(mode="w+b", prefix="codex-exec-", suffix=".stdin")
+    try:
+        fh.write(input_text.encode("utf-8"))
+        fh.flush()
+        fh.seek(0)
+        return fh
+    except Exception:
+        fh.close()
+        raise
+
+
+def _spawn_exec(cmd: List[str], *, cwd: Optional[str], input_text: Optional[str], stdout, stderr):
+    in_f = _make_stdin_file(input_text) if input_text is not None else None
+    try:
+        return subprocess.Popen(
+            cmd, cwd=cwd, stdin=in_f if in_f is not None else subprocess.DEVNULL,
+            stdout=stdout, stderr=stderr,
+            **({"creationflags": 0x200} if sys.platform == "win32" else {"start_new_session": True}),
+        )
+    finally:
+        if in_f is not None:
+            in_f.close()
+
+
 def _run_exec_command(
     cmd: List[str],
     *,
     cwd: Optional[str] = None,
     timeout: float = 0.0,
+    input_text: Optional[str] = None,
 ) -> Tuple[bool, Optional[int], str, str, Optional[int]]:
     """Run codex exec without ever killing it on timeout; positive timeout detaches cleanly."""
     if not timeout or timeout <= 0:
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        proc = subprocess.run(cmd, cwd=cwd, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return False, proc.returncode, proc.stdout, proc.stderr, None
 
     out_f = tempfile.NamedTemporaryFile(prefix="codex-exec-", suffix=".jsonl", delete=False)
     err_f = tempfile.NamedTemporaryFile(prefix="codex-exec-", suffix=".stderr.log", delete=False)
     out_path, err_path = out_f.name, err_f.name
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=out_f,
-            stderr=err_f,
-            **({"creationflags": 0x200} if sys.platform == "win32" else {"start_new_session": True}),
-        )
+        proc = _spawn_exec(cmd, cwd=cwd, input_text=input_text, stdout=out_f, stderr=err_f)
     finally:
         out_f.close()
         err_f.close()
@@ -823,12 +1087,6 @@ def _run_exec_command(
             return Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
-
-    def _safe_unlink(path: str) -> None:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
 
     try:
         rc = proc.wait(timeout=timeout)
@@ -867,38 +1125,46 @@ def cmd_new(args: argparse.Namespace) -> int:
     cmd = codex_command(codex_bin, ["exec", "--json", "--skip-git-repo-check", "-C", target_cwd, "-s", args.sandbox])
     if args.model:
         cmd.extend(["-m", args.model])
+    if getattr(args, "effort", None):
+        cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
     if args.worktree:
         cmd.append("--worktree")
-    cmd.append(message)
+    cmd.append("-")
 
-    timed_out, rc, stdout_text, stderr_text, pid = _run_exec_command(cmd, timeout=args.timeout)
+    timed_out, rc, stdout_text, stderr_text, pid = _run_exec_command(cmd, timeout=args.timeout, input_text=message)
     thread_id, reply = _parse_exec_jsonl_output(stdout_text)
+    actual_cwd = None
+    if thread_id:
+        try:
+            info = resolve_thread(thread_id, codex_home=args.codex_home, cwd=target_cwd, allow_global_fallback=True)
+        except (FileNotFoundError, ValueError):
+            pass
+        else:
+            if info["thread_id"] == thread_id and info["cwd"] and os.path.isdir(info["cwd"]):
+                actual_cwd = info["cwd"]
+    result: Dict[str, Any] = {"thread_id": thread_id, "cwd": actual_cwd or target_cwd}
+    if args.worktree and (not actual_cwd or os.path.realpath(actual_cwd) == os.path.realpath(target_cwd)):
+        result["verify_cwd_note"] = "Worktree cwd not yet resolved; re-verify with status --thread <id> --verify-cwd once created."
+    elif args.verify_cwd:
+        result["git_status"] = git_status_short(result["cwd"])
     if timed_out:
-        result: Dict[str, Any] = {
+        result.update({
             "status": "timeout",
             "still_running": True,
             "pid": pid,
-            "thread_id": thread_id,
-            "cwd": target_cwd,
             "partial_reply": reply,
             "hint": "Codex is still running (NOT killed). Run status/timeline to inspect progress, or watch to continue waiting.",
-        }
-        if args.verify_cwd:
-            result["git_status"] = git_status_short(target_cwd)
+        })
         emit(result, args.json)
         return 124
 
-    result = {
+    result.update({
         "status": "completed" if rc == 0 else "failed",
-        "thread_id": thread_id,
-        "cwd": target_cwd,
         "returncode": rc,
         "reply": reply,
-    }
+    })
     if rc != 0 and stderr_text.strip():
         result["stderr"] = stderr_text.strip()[:800]
-    if args.verify_cwd:
-        result["git_status"] = git_status_short(target_cwd)
     emit(result, args.json)
     return 0 if rc == 0 else (rc if rc is not None else 1)
 
@@ -1303,12 +1569,123 @@ def detect_shadow_guard(events, role_or_scope=None) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _assistant_last_boundary_sub(txt: str, phase: str) -> Optional[int]:
+    """Return the sub-index of the last non-work item emitted for an assistant message, or None."""
+    if phase == "commentary" or not txt:
+        return None
+    if "[external_agent_tool_" not in txt:
+        return 0
+    sub = 0
+    last_non_work: Optional[int] = None
+    pos = 0
+    for m in _EXT_BLOCK_RE.finditer(txt):
+        if txt[pos:m.start()].strip():
+            last_non_work = sub
+            sub += 1
+        if m.group(1) is not None:
+            sub += 1
+        pos = m.end()
+    if txt[pos:].strip():
+        last_non_work = sub
+    return last_non_work
+
+
+def _recover_timeline_prefix_state(fh, end_offset: int) -> Tuple[Optional[str], str]:
+    """Scan backwards before a 2 MiB tail window to recover active (turn_id, boundary_tag)."""
+    pos = end_offset
+    carry = b""
+    boundary_tag: Optional[str] = None
+    turn_id: Optional[str] = None
+    fallback_turn_id: Optional[str] = None
+    chunk_size = 256 * 1024
+
+    while pos > 0 and (boundary_tag is None or turn_id is None):
+        read_start = max(0, pos - chunk_size)
+        fh.seek(read_start)
+        block = fh.read(pos - read_start) + carry
+        if read_start > 0:
+            nl = block.find(b"\n")
+            if nl == -1:
+                carry = block
+                pos = read_start
+                continue
+            carry = block[: nl + 1]
+            body = block[nl + 1 :]
+            body_offset = read_start + nl + 1
+        else:
+            carry = b""
+            body = block
+            body_offset = 0
+
+        lines_with_off = []
+        off = body_offset
+        for raw_line in body.splitlines(keepends=True):
+            lines_with_off.append((off, raw_line))
+            off += len(raw_line)
+
+        for line_off, raw_line in reversed(lines_with_off):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped.decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            t = obj.get("type")
+            p = obj.get("payload")
+            if not isinstance(p, dict):
+                continue
+            if t == "turn_context":
+                if turn_id is None and p.get("turn_id"):
+                    turn_id = str(p["turn_id"])
+            elif t == "event_msg":
+                pt = p.get("type")
+                if pt == "task_started":
+                    if boundary_tag is None:
+                        boundary_tag = str(line_off)
+                    if turn_id is None:
+                        turn_id = str(p.get("turn_id") or f"turn-{line_off}")
+                elif pt in ("task_complete", "turn_aborted"):
+                    if boundary_tag is None:
+                        boundary_tag = str(line_off)
+                    if turn_id is None and fallback_turn_id is not None:
+                        turn_id = fallback_turn_id
+            elif t == "response_item" and p.get("type") == "message":
+                role = p.get("role")
+                if role == "user":
+                    content = p.get("content")
+                    parts = [x.get("text", "") for x in (content or []) if isinstance(x, dict) and x.get("text")]
+                    raw_txt = "\n".join(parts).strip()
+                    if raw_txt and not raw_txt.startswith("<environment_context") and not raw_txt.startswith("<INSTRUCTIONS"):
+                        if boundary_tag is None:
+                            boundary_tag = str(line_off)
+                        if turn_id is None:
+                            if p.get("turn_id"):
+                                turn_id = str(p["turn_id"])
+                            elif fallback_turn_id is None:
+                                fallback_turn_id = f"turn-{line_off}"
+                elif role == "assistant":
+                    phase = p.get("phase") or "final_answer"
+                    bsub = _assistant_last_boundary_sub(extract_assistant_text(p), phase)
+                    if bsub is not None and boundary_tag is None:
+                        boundary_tag = str(line_off) if bsub == 0 else f"{line_off}-{bsub}"
+            if boundary_tag is not None and turn_id is not None:
+                break
+        pos = read_start
+
+    return (turn_id or fallback_turn_id), (boundary_tag or "0")
+
+
 def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict[str, Any]:
     """Read structured timeline of the latest turns from a rollout JSONL file."""
     items: List[Dict[str, Any]] = []
     tool_items_by_call_id: Dict[str, Dict[str, Any]] = {}
     status = "idle"
     current_turn_id = None
+    turn_start = 0
+    boundary_tag = "0"
     turn_started_at = None
     tool_count_in_turn = 0
     last_reply = ""
@@ -1319,20 +1696,49 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
 
     # Read up to last 2MB so huge multi-hour rollouts stay fast (<40ms)
     max_bytes = 2048 * 1024
+    start_offset = 0
+    raw_chunk = b""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as fh:
             if size > max_bytes:
                 fh.seek(size - max_bytes)
                 fh.readline()
-            chunk = fh.read().decode("utf-8", errors="replace")
+                start_offset = fh.tell()
+                current_turn_id, boundary_tag = _recover_timeline_prefix_state(fh, start_offset)
+                fh.seek(start_offset)
+            raw_chunk = fh.read()
     except Exception:
-        chunk = ""
+        raw_chunk = b""
+
+    cur_line_offset = start_offset
+    line_sub_idx = 0
+
+    def start_turn(turn_id=None, anchor_offset: int = 0) -> None:
+        nonlocal current_turn_id, turn_start, boundary_tag
+        current_turn_id = str(turn_id) if turn_id else f"turn-{anchor_offset}"
+        turn_start = len(items)
+        boundary_tag = str(anchor_offset)
+
+    def append_item(item: Dict[str, Any], native_id: Optional[str] = None) -> None:
+        nonlocal line_sub_idx, boundary_tag
+        if current_turn_id is None:
+            start_turn(anchor_offset=cur_line_offset)
+        sub = line_sub_idx
+        line_sub_idx += 1
+        item["event_id"] = native_id or (f"off:{cur_line_offset}" if sub == 0 else f"off:{cur_line_offset}:{sub}")
+        item["turn_id"] = current_turn_id
+        is_work = item["kind"] == "tool" or (item["kind"] == "assistant" and item.get("phase") == "commentary")
+        if is_work:
+            item["work_group_id"] = f"{current_turn_id}:wg-{boundary_tag}"
+        else:
+            boundary_tag = str(cur_line_offset) if sub == 0 else f"{cur_line_offset}-{sub}"
+        items.append(item)
 
     def emit_assistant(text: str, ts_val: str, phase_val: str) -> None:
         nonlocal last_reply
         last_reply = text
-        items.append({
+        append_item({
             "kind": "assistant",
             "sender": "codex",
             "ts": ts_val,
@@ -1341,12 +1747,16 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
             "phase": phase_val,
         })
 
-    for line in chunk.splitlines():
-        line = line.strip()
+    offset_cursor = start_offset
+    for raw_line in raw_chunk.splitlines(keepends=True):
+        cur_line_offset = offset_cursor
+        offset_cursor += len(raw_line)
+        line_sub_idx = 0
+        line = raw_line.strip()
         if not line:
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(line.decode("utf-8", errors="replace"))
         except Exception:
             continue
         if not isinstance(obj, dict):
@@ -1357,24 +1767,28 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
         p = obj.get("payload")
         if not isinstance(p, dict):
             continue
-        if t == "event_msg":
+        if t == "turn_context":
+            if p.get("turn_id"):
+                current_turn_id = str(p["turn_id"])
+        elif t == "event_msg":
             pt = p.get("type")
             if pt == "token_count":
                 context_usage = parse_context_usage(p, meta)
             elif pt == "task_started":
                 status = "running"
-                current_turn_id = p.get("turn_id") or current_turn_id
+                start_turn(p.get("turn_id"), cur_line_offset)
                 turn_started_at = p.get("started_at")
                 tool_count_in_turn = 0
             elif pt == "task_complete":
                 status = "idle"
-                current_turn_id = p.get("turn_id") or current_turn_id
+                if current_turn_id is None:
+                    start_turn(p.get("turn_id"), cur_line_offset)
                 msg = p.get("last_agent_message") or ""
                 if msg:
                     last_reply = msg
                     if not (items and items[-1].get("kind") == "assistant" and items[-1].get("detail") == msg[:20000]):
                         emit_assistant(msg, ts, "final_answer")
-                items.append({
+                append_item({
                     "kind": "turn_done",
                     "sender": "system",
                     "ts": ts,
@@ -1385,7 +1799,9 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
             elif pt == "turn_aborted":
                 status = "aborted"
                 reason = p.get("reason") or "unknown"
-                items.append({"kind": "aborted", "sender": "system", "ts": ts, "title": f"执行中断 ({reason})", "detail": ""})
+                if current_turn_id is None:
+                    start_turn(p.get("turn_id"), cur_line_offset)
+                append_item({"kind": "aborted", "sender": "system", "ts": ts, "title": f"执行中断 ({reason})", "detail": ""})
         elif t == "response_item":
             pt = p.get("type")
             if pt == "message":
@@ -1397,7 +1813,12 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
                     if raw_txt and not raw_txt.startswith("<environment_context") and not raw_txt.startswith("<INSTRUCTIONS"):
                         sender, clean_txt = _classify_user_message(raw_txt)
                         last_user = clean_txt
-                        items.append({"kind": "user", "sender": sender, "ts": ts, "title": "", "detail": clean_txt[:8000]})
+                        # The first user message after task_started belongs to the turn it opened.
+                        if current_turn_id is None or len(items) != turn_start:
+                            start_turn(p.get("turn_id"), cur_line_offset)
+                        elif p.get("turn_id"):
+                            current_turn_id = str(p["turn_id"])
+                        append_item({"kind": "user", "sender": sender, "ts": ts, "title": "", "detail": clean_txt[:8000]})
                 elif role == "assistant":
                     txt = extract_assistant_text(p)
                     if txt:
@@ -1414,7 +1835,7 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
                                     t_title, t_detail = _parse_external_tool_call(
                                         m.group(1).strip(), (m.group(2) or "").strip()
                                     )
-                                    items.append({
+                                    append_item({
                                         "kind": "tool",
                                         "sender": "tool",
                                         "ts": ts,
@@ -1439,6 +1860,7 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
                 tool_count_in_turn += 1
                 raw_arg = p.get("input") or p.get("arguments")
                 summary = summarize_tool_call(str(p.get("name") or "tool"), raw_arg)
+                cid = p.get("call_id")
                 tool_item = {
                     "kind": "tool",
                     "sender": "tool",
@@ -1447,8 +1869,7 @@ def read_thread_timeline(path: str, limit: int = 80, role_or_scope=None) -> Dict
                     "detail": _format_tool_detail(raw_arg),
                     "output": "",
                 }
-                items.append(tool_item)
-                cid = p.get("call_id")
+                append_item(tool_item, native_id=f"call:{cid}" if isinstance(cid, str) and cid else None)
                 if isinstance(cid, str) and cid:
                     tool_items_by_call_id[cid] = tool_item
             elif pt in ("custom_tool_call_output", "function_call_output"):
@@ -1496,7 +1917,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
     if not codex_bin:
         print("Error: codex binary not found.", file=sys.stderr)
         return 1
-    info = resolve_thread(args.thread, codex_home=args.codex_home, cwd=args.cwd)
+    info = resolve_thread(args.thread, codex_home=args.codex_home, cwd=args.cwd, allow_global_fallback=not bool(args.cwd))
     proc = subprocess.run(codex_command(codex_bin, ["archive", info["thread_id"]]), capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = {
         "status": "archived" if proc.returncode == 0 else "archive_failed",
@@ -1544,11 +1965,20 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     info = resolve_thread(args.thread, codex_home=args.codex_home, cwd=args.cwd)
     offset = args.offset if args.offset is not None else os.path.getsize(info["rollout_path"])
-    result = watch_rollout(info["rollout_path"], start_offset=offset, timeout_sec=args.timeout)
+    result = watch_rollout(
+        info["rollout_path"],
+        start_offset=offset,
+        timeout_sec=args.timeout,
+        require_task_started=bool(getattr(args, "require_task_started", False)),
+        ignore_turn_id=getattr(args, "ignore_turn_id", None),
+        expected_turn_id=getattr(args, "turn_id", None),
+    )
+    refreshed = inspect_rollout(info["rollout_path"]) or info
+    resolved_cwd = refreshed["cwd"]
     result["thread_id"] = info["thread_id"]
-    result["cwd"] = info["cwd"]
+    result["cwd"] = resolved_cwd
     if args.verify_cwd:
-        result["git_status"] = git_status_short(info["cwd"])
+        result["git_status"] = git_status_short(resolved_cwd)
     emit(result, args.json)
     if result["status"] == "completed":
         return 0
@@ -1597,41 +2027,48 @@ def _run_exec_resume(
     args: argparse.Namespace,
     start_offset: int,
 ) -> int:
-    run_cwd = args.cd or info.get("cwd") or os.getcwd()
-    if not os.path.isdir(run_cwd):
-        run_cwd = os.getcwd()
-    sandbox = getattr(args, "sandbox", None) or "workspace-write"
-    cmd = codex_command(codex_bin, [
+    if args.cd:
+        effective_cwd = os.path.abspath(os.path.expanduser(args.cd))
+        if not os.path.isdir(effective_cwd):
+            raise ValueError(f"--cd directory does not exist: {effective_cwd}")
+    else:
+        effective_cwd = info.get("cwd") or ""
+        if not effective_cwd or not os.path.isdir(effective_cwd):
+            raise ValueError(f"Thread working directory does not exist: {effective_cwd or '(empty)'}; pass --cd <dir> to override.")
+    run_cwd = effective_cwd
+    sandbox = getattr(args, "sandbox", None) or info.get("sandbox_mode") or "workspace-write"
+    cmd_args = [
         "exec",
         "resume",
         "-c",
         f'sandbox_mode="{sandbox}"',
         "--json",
         "--skip-git-repo-check",
-        info["thread_id"],
-        message,
-    ])
+    ]
+    if getattr(args, "model", None):
+        cmd_args.extend(["-m", args.model])
+    if getattr(args, "effort", None):
+        cmd_args.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
+    cmd_args.extend([info["thread_id"], "-"])
+    cmd = codex_command(codex_bin, cmd_args)
 
     if args.no_wait:
-        subprocess.Popen(
-            cmd,
-            cwd=run_cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **({"creationflags": 0x200} if sys.platform == "win32" else {"start_new_session": True}),
-        )
+        _spawn_exec(cmd, cwd=run_cwd, input_text=message, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         out = {
             "status": "resuming",
             "mode": "exec_resume_detached",
             "thread_id": info["thread_id"],
-            "cwd": info["cwd"],
+            "cwd": run_cwd,
             "offset": start_offset,
+            "require_task_started": True,
+            "ignore_turn_id": info.get("last_turn_id"),
         }
+        if args.verify_cwd:
+            out["git_status"] = git_status_short(run_cwd)
         emit(out, args.json)
         return 0
 
-    timed_out, rc, stdout_text, stderr_text, pid = _run_exec_command(cmd, cwd=run_cwd, timeout=args.timeout)
+    timed_out, rc, stdout_text, stderr_text, pid = _run_exec_command(cmd, cwd=run_cwd, timeout=args.timeout, input_text=message)
     resumed_tid, reply = _parse_exec_jsonl_output(stdout_text)
     if timed_out:
         result: Dict[str, Any] = {
@@ -1640,13 +2077,15 @@ def _run_exec_resume(
             "mode": "exec_resume",
             "pid": pid,
             "thread_id": resumed_tid or info["thread_id"],
-            "cwd": info["cwd"],
+            "cwd": run_cwd,
             "offset": start_offset,
+            "require_task_started": True,
+            "ignore_turn_id": info.get("last_turn_id"),
             "partial_reply": reply,
             "hint": "Codex is still running (NOT killed). Run status/timeline to inspect progress, or watch to continue waiting.",
         }
         if args.verify_cwd:
-            result["git_status"] = git_status_short(info["cwd"])
+            result["git_status"] = git_status_short(run_cwd)
         emit(result, args.json)
         return 124
 
@@ -1654,14 +2093,14 @@ def _run_exec_resume(
         "status": "completed" if rc == 0 else "failed",
         "mode": "exec_resume",
         "thread_id": resumed_tid or info["thread_id"],
-        "cwd": info["cwd"],
+        "cwd": run_cwd,
         "returncode": rc,
         "reply": reply,
     }
     if rc != 0 and stderr_text.strip():
         result["stderr"] = stderr_text.strip()[:800]
     if args.verify_cwd:
-        result["git_status"] = git_status_short(info["cwd"])
+        result["git_status"] = git_status_short(run_cwd)
     emit(result, args.json)
     return 0 if rc == 0 else (rc if rc is not None else 1)
 
@@ -1683,26 +2122,69 @@ def cmd_send(args: argparse.Namespace) -> int:
     if not args.no_prefix:
         message = f"[From Antigravity Gemini]\n{message}"
 
-    info = resolve_thread(args.thread, codex_home=args.codex_home, cwd=args.cwd)
+    info = resolve_thread(args.thread, codex_home=args.codex_home, cwd=args.cwd, allow_global_fallback=False)
+    effective_cwd = os.path.abspath(os.path.expanduser(args.cd)) if args.cd else (info.get("cwd") or "")
+    use_exec_resume = _should_use_exec_resume(info)
+    if not use_exec_resume and getattr(args, "sandbox", None) == "read-only":
+        emit({
+            "status": "sandbox_not_enforced",
+            "thread_id": info["thread_id"],
+            "cwd": effective_cwd,
+            "sandbox": "read-only",
+            "originator_kind": info.get("originator_kind"),
+            "error": "codex queue cannot enforce --sandbox read-only on an active or Desktop session; "
+                     "start a fresh `new --sandbox read-only` or wait for the headless read-only thread to become idle.",
+        }, args.json)
+        return 2
+    if args.cd and not os.path.isdir(effective_cwd):
+        raise ValueError(f"--cd directory does not exist: {effective_cwd}")
+    if not args.cd and (not effective_cwd or not os.path.isdir(effective_cwd)):
+        raise ValueError(f"Thread working directory does not exist: {effective_cwd or '(empty)'}; pass --cd <dir> to override.")
     rollout_path = info["rollout_path"]
     # Anchor EOF before enqueueing so fast replies are never missed
     start_offset = os.path.getsize(rollout_path)
 
     # Headless codex_exec threads have no open desktop window to drain codex queue; resume directly via exec resume
-    if _should_use_exec_resume(info):
+    if use_exec_resume:
         return _run_exec_resume(codex_bin, info, message, args, start_offset)
 
     cmd = codex_command(codex_bin, ["queue", "--thread", info["thread_id"], "--message", message])
     if args.resume:
         cmd.append("--resume")
     if args.cd:
-        cmd.extend(["-C", args.cd])
+        cmd.extend(["-C", effective_cwd])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    cmd_utf16_len = _win_cmdline_utf16_len(cmd)
+    if sys.platform == "win32" and cmd_utf16_len > WINDOWS_CMDLINE_UTF16_LIMIT:
+        emit({
+            "status": "message_too_long",
+            "thread_id": info["thread_id"],
+            "cwd": effective_cwd,
+            "length": cmd_utf16_len,
+            "limit": WINDOWS_CMDLINE_UTF16_LIMIT,
+            "error": "Windows codex queue command line limit exceeded; shorten the message or use headless codex exec/resume (which streams prompts via stdin).",
+        }, args.json)
+        return 2
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        if exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206:
+            emit({
+                "status": "message_too_long",
+                "thread_id": info["thread_id"],
+                "cwd": effective_cwd,
+                "length": cmd_utf16_len,
+                "limit": WINDOWS_CMDLINE_UTF16_LIMIT,
+                "error": "Windows codex queue command line limit exceeded; shorten the message or use headless codex exec/resume (which streams prompts via stdin).",
+            }, args.json)
+            return 2
+        raise
     if proc.returncode != 0:
         err = {
             "status": "queue_failed",
             "thread_id": info["thread_id"],
+            "cwd": effective_cwd,
             "returncode": proc.returncode,
             "stdout": proc.stdout.strip(),
             "stderr": proc.stderr.strip(),
@@ -1719,20 +2201,29 @@ def cmd_send(args: argparse.Namespace) -> int:
             "status": "queued",
             "mode": "queue",
             "thread_id": info["thread_id"],
-            "cwd": info["cwd"],
+            "cwd": effective_cwd,
             "offset": start_offset,
+            "require_task_started": True,
+            "ignore_turn_id": info.get("last_turn_id"),
             "queue_output": proc.stdout.strip(),
         }
+        if getattr(args, "model", None) or getattr(args, "effort", None):
+            out["model_note"] = "Codex Desktop queue uses the thread's active model/effort; switch inside Codex Desktop."
+        if args.verify_cwd:
+            out["git_status"] = git_status_short(effective_cwd)
         emit(out, args.json)
         return 0
 
-    result = watch_rollout(rollout_path, start_offset=start_offset, timeout_sec=args.timeout)
+    result = watch_rollout(rollout_path, start_offset=start_offset, timeout_sec=args.timeout,
+                           require_task_started=True, ignore_turn_id=info.get("last_turn_id"))
     result["mode"] = "queue"
     result["thread_id"] = info["thread_id"]
-    result["cwd"] = info["cwd"]
+    result["cwd"] = effective_cwd
     result["queue_output"] = proc.stdout.strip()
+    if getattr(args, "model", None) or getattr(args, "effort", None):
+        result["model_note"] = "Codex Desktop queue uses the thread's active model/effort; switch inside Codex Desktop."
     if args.verify_cwd:
-        result["git_status"] = git_status_short(info["cwd"])
+        result["git_status"] = git_status_short(effective_cwd)
     emit(result, args.json)
     if result["status"] == "completed":
         return 0
@@ -1855,11 +2346,21 @@ def cmd_arena_merge(args: argparse.Namespace) -> int:
             emit({"status": "conflict", "conflicts": conflicts}, args.json)
             return 2
         raise ValueError((merge.stderr or merge.stdout).strip())
+    result = {"status": "merged", "merged_branch": args.branch}
+    errors = []
     try:
         _, _, errors = _arena_cleanup(repo, worktrees, branches)
+        if errors:
+            registered = _arena_worktrees(repo)
+            paths = dict.fromkeys(os.path.realpath(os.path.expanduser(path)) for path in worktrees)
+            result["remaining_worktrees"] = [path for path in paths if path in registered]
+            result["remaining_branches"] = [
+                branch for branch in dict.fromkeys(branches)
+                if _arena_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+            ]
     except (ValueError, OSError) as exc:
-        errors = [str(exc)]
-    result = {"status": "merged", "merged_branch": args.branch, "cleaned": not errors}
+        errors.append(str(exc))
+    result["cleaned"] = not errors
     if errors:
         result["cleanup_errors"] = errors
     emit(result, args.json)
@@ -1922,7 +2423,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--codex-home", default=DEFAULT_CODEX_HOME, help="Codex home directory (default: ~/.codex)")
     sub = p.add_subparsers(dest="command", required=True)
 
-    doctor = sub.add_parser("doctor", help="Check the local Codex Bridge environment")
+    doctor = sub.add_parser("doctor", help="Check the local agy-codex-bridge environment")
     doctor.add_argument("--json", action="store_true")
     doctor.set_defaults(func=cmd_doctor)
 
@@ -1974,6 +2475,7 @@ def build_parser() -> argparse.ArgumentParser:
     pn.add_argument("--message-file", help="Read initial instruction from file")
     pn.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write", "danger-full-access"])
     pn.add_argument("--model", help="Optional model override")
+    pn.add_argument("--effort", type=str.lower, choices=VALID_EFFORTS, help="Optional reasoning effort override")
     pn.add_argument("--worktree", action="store_true", help="Run in an isolated Git worktree")
     pn.add_argument("--no-prefix", action="store_true")
     pn.add_argument("--timeout", type=float, default=0.0, help="Optional check-in timeout in seconds (0 = wait without killing Codex; positive = detach without killing)")
@@ -2006,6 +2508,10 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--thread", default="latest")
     pw.add_argument("--cwd", help="Workspace hint when using --thread latest")
     pw.add_argument("--offset", type=int, help="Byte offset to resume watching from")
+    pw.add_argument("--require-task-started", action="store_true",
+                    help="Wait for a fresh task_started before accepting completion or abort")
+    pw.add_argument("--ignore-turn-id", help="Ignore events belonging to this prior turn_id")
+    pw.add_argument("--turn-id", help="Only accept completion/abort for this already-started turn_id")
     pw.add_argument("--timeout", type=float, default=0.0, help="Optional watch timeout in seconds (0 = unlimited)")
     pw.add_argument("--verify-cwd", action="store_true")
     pw.add_argument("--json", action="store_true")
@@ -2013,11 +2519,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     px = sub.add_parser("send", help="Queue a message to a Codex thread and watch until completion")
     px.add_argument("--thread", default="latest")
-    px.add_argument("--cwd", help="Workspace hint when using --thread latest")
+    px.add_argument("--cwd", help="Restrict thread selection to this workspace")
     px.add_argument("--message", "-m", help="Instruction text to send")
     px.add_argument("--message-file", help="Read instruction text from file")
     px.add_argument("--resume", action="store_true", help="Pass --resume to codex queue")
-    px.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write", "danger-full-access"])
+    px.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"])
+    px.add_argument("--model", help="Optional model override (applied on headless exec resume)")
+    px.add_argument("--effort", type=str.lower, choices=VALID_EFFORTS,
+                    help="Optional reasoning effort override (applied on headless exec resume)")
     px.add_argument("--cd", help="Optional -C working root override for codex queue")
     px.add_argument("--no-prefix", action="store_true", help="Do not prepend [From Antigravity Gemini]")
     px.add_argument("--no-wait", action="store_true", help="Return immediately after queueing")
@@ -2036,6 +2545,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     args = parser.parse_args()
     try:
