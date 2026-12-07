@@ -248,6 +248,7 @@ try {
   const bareRepo = path.join(tmp, "origin.git");
   fs.mkdirSync(bareRepo, { recursive: true });
   git(bareRepo, ["init", "--bare", "-q"]);
+  git(bareRepo, ["symbolic-ref", "HEAD", "refs/heads/main"]);
   const seedRepo = path.join(tmp, "seed");
   fs.mkdirSync(seedRepo, { recursive: true });
   git(seedRepo, ["init", "-q"]);
