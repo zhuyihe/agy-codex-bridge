@@ -3258,8 +3258,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path2) {
-      let input2 = path2;
+    function removeDotSegments(path3) {
+      let input2 = path3;
       const output2 = [];
       let nextSlash = -1;
       let len = 0;
@@ -3333,11 +3333,11 @@ var require_utils = __commonJS({
       }
       return output2.join("");
     }
-    function removeDotSegmentsRelative(path2) {
-      if (path2 === "" || path2[0] === "/") {
-        return removeDotSegments(path2);
+    function removeDotSegmentsRelative(path3) {
+      if (path3 === "" || path3[0] === "/") {
+        return removeDotSegments(path3);
       }
-      const segments = path2.split("/");
+      const segments = path3.split("/");
       const last = segments.length - 1;
       const output2 = [];
       let trailingDirectory = false;
@@ -3700,8 +3700,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path2 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path2 && path2 !== "/" ? path2 : void 0;
+        const path3 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path3 && path3 !== "/" ? path3 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -7238,12 +7238,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs2, exportName) {
+    function addFormats(ajv, list, fs3, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs2[f]);
+        ajv.addFormat(f, fs3[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -7625,8 +7625,8 @@ function getErrorMap() {
 
 // node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path: path2, errorMaps, issueData } = params;
-  const fullPath = [...path2, ...issueData.path || []];
+  const { data, path: path3, errorMaps, issueData } = params;
+  const fullPath = [...path3, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -7741,11 +7741,11 @@ var errorUtil;
 
 // node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path2, key) {
+  constructor(parent, value, path3, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path2;
+    this._path = path3;
     this._key = key;
   }
   get path() {
@@ -11701,10 +11701,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path2) {
-  if (!path2)
+function getElementAtPath(obj, path3) {
+  if (!path3)
     return obj;
-  return path2.reduce((acc, key) => acc?.[key], obj);
+  return path3.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -12044,11 +12044,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path2, issues) {
+function prefixIssues(path3, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path2);
+    iss.path.unshift(path3);
     return iss;
   });
 }
@@ -12510,16 +12510,16 @@ function flattenError(error62, mapper = (issue2) => issue2.message) {
 }
 function formatError(error62, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error63, path2 = []) => {
+  const processError = (error63, path3 = []) => {
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path2, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path3, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path2, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path2, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
       } else {
-        const fullpath = [...path2, ...issue2.path];
+        const fullpath = [...path3, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -12558,17 +12558,17 @@ function formatError(error62, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error62, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error63, path2 = []) => {
+  const processError = (error63, path3 = []) => {
     var _a3;
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path2, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path3, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path2, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path2, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path3, ...issue2.path]);
       } else {
-        const fullpath = [...path2, ...issue2.path];
+        const fullpath = [...path3, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -12607,8 +12607,8 @@ function treeifyError(error62, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path2 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path2) {
+  const path3 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path3) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -28159,11 +28159,11 @@ function normalizeObjectSchema(schema) {
   }
   return void 0;
 }
-function getDotPath(path2) {
-  if (path2.length === 0) {
+function getDotPath(path3) {
+  if (path3.length === 0) {
     return "object root";
   }
-  return path2.reduce((acc, seg, index) => {
+  return path3.reduce((acc, seg, index) => {
     if (index === 0) {
       return String(seg);
     }
@@ -30390,13 +30390,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path2 = ref.slice(1).split("/").filter(Boolean);
-  if (path2.length === 0) {
+  const path3 = ref.slice(1).split("/").filter(Boolean);
+  if (path3.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path2[0] === defsKey) {
-    const key = path2[1] === void 0 ? void 0 : decodeJSONPointerSegment(path2[1]);
+  if (path3[0] === defsKey) {
+    const key = path3[1] === void 0 ? void 0 : decodeJSONPointerSegment(path3[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -36652,42 +36652,612 @@ var StdioServerTransport = class {
 };
 
 // server.mjs
-import { execFile, spawn } from "node:child_process";
+import { execFile as execFile2, spawn } from "node:child_process";
+import fs2 from "node:fs";
+import os2 from "node:os";
+import path2 from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify as promisify2 } from "node:util";
+
+// updater.mjs
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
-var __dirname = path.dirname(fileURLToPath(import.meta.url));
+var DEFAULT_REPO = { owner: "zhuyihe", repo: "agy-codex-bridge" };
+var DEFAULT_TTL_MS = 6 * 60 * 60 * 1e3;
+var FETCH_TIMEOUT_MS = 8e3;
+var DOWNLOAD_TIMEOUT_MS = 3e4;
+var MAX_ARCHIVE_BYTES = 25 * 1024 * 1024;
+var ALLOWED_ARCHIVE_HOSTS = /* @__PURE__ */ new Set([
+  "github.com",
+  "codeload.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com"
+]);
+var REQUIRED_RUNTIME_FILES = [
+  "plugin.json",
+  "mcp_config.json",
+  path.join("mcp-app", "dist", "server.mjs"),
+  path.join("mcp-app", "dist", "board.html"),
+  path.join("skills", "agy-codex-bridge", "scripts", "codex_ctl.py")
+];
+var COPY_SKIP_NAMES = /* @__PURE__ */ new Set([".git", "__pycache__", ".DS_Store", "node_modules"]);
+var INSTALL_MARKER = ".agy-codex-bridge-install.json";
+function parseSemver(raw) {
+  if (typeof raw !== "string") return null;
+  const m = raw.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  const prerelease = m[4] ? m[4].split(".") : [];
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null;
+  return {
+    major,
+    minor,
+    patch,
+    prerelease,
+    normalized: `${major}.${minor}.${patch}${m[4] ? `-${m[4]}` : ""}`
+  };
+}
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (!aPre.length && !bPre.length) return 0;
+  if (!aPre.length) return 1;
+  if (!bPre.length) return -1;
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const x = aPre[i];
+    const y = bPre[i];
+    if (x === y) continue;
+    const xNum = /^\d+$/.test(x);
+    const yNum = /^\d+$/.test(y);
+    if (xNum && yNum) return Number(x) > Number(y) ? 1 : -1;
+    if (xNum !== yNum) return xNum ? -1 : 1;
+    return x > y ? 1 : -1;
+  }
+  return 0;
+}
+function readPluginManifest(pluginRoot) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(pluginRoot, "plugin.json"), "utf8"));
+    return {
+      name: typeof raw.name === "string" ? raw.name : "agy-codex-bridge",
+      version: parseSemver(raw.version)?.normalized || "0.0.0",
+      repository: typeof raw.repository === "string" ? raw.repository : typeof raw.homepage === "string" ? raw.homepage : ""
+    };
+  } catch {
+    return { name: "agy-codex-bridge", version: "0.0.0", repository: "" };
+  }
+}
+function parseGitHubRepo(url2) {
+  if (typeof url2 === "string") {
+    const m = url2.trim().match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
+    if (m) return { owner: m[1], repo: m[2] };
+  }
+  return { ...DEFAULT_REPO };
+}
+function isWithinDir(parentDir, childPath) {
+  const rel = path.relative(parentDir, childPath);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+function detectInstallMode(pluginRoot, options = {}) {
+  const realRoot = fs.existsSync(pluginRoot) ? fs.realpathSync(pluginRoot) : path.resolve(pluginRoot);
+  if (fs.existsSync(path.join(realRoot, ".git"))) {
+    return { mode: "git", repoDir: realRoot, syncTarget: null, canAutoUpdate: true };
+  }
+  const markerPath = path.join(realRoot, INSTALL_MARKER);
+  if (fs.existsSync(markerPath)) {
+    try {
+      const marker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+      if (marker?.installer === "agy-codex-bridge" && typeof marker.source === "string" && fs.existsSync(path.join(marker.source, ".git"))) {
+        return { mode: "git-copy", repoDir: fs.realpathSync(marker.source), syncTarget: realRoot, canAutoUpdate: true };
+      }
+    } catch {
+    }
+  }
+  const configDir = path.resolve(options.configDir || process.env.GEMINI_CONFIG_DIR || path.join(os.homedir(), ".gemini", "config"));
+  const pluginsDirRaw = path.join(configDir, "plugins");
+  const pluginsDir = fs.existsSync(pluginsDirRaw) ? fs.realpathSync(pluginsDirRaw) : pluginsDirRaw;
+  if (isWithinDir(pluginsDir, realRoot)) {
+    try {
+      fs.accessSync(realRoot, fs.constants.W_OK);
+      return { mode: "standalone", repoDir: null, syncTarget: realRoot, canAutoUpdate: true };
+    } catch {
+    }
+  }
+  return { mode: "readonly", repoDir: null, syncTarget: null, canAutoUpdate: false };
+}
+function readUpdateCache(cacheFile) {
+  try {
+    if (!fs.existsSync(cacheFile)) return null;
+    const data = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  }
+}
+function writeUpdateCache(cacheFile, data) {
+  try {
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 384 });
+    fs.renameSync(tmp, cacheFile);
+  } catch {
+  }
+}
+async function fetchWithTimeout(fetchImpl, url2, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("Request timed out")), timeoutMs);
+  try {
+    return await fetchImpl(url2, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function trimReleaseNotes(body) {
+  if (typeof body !== "string") return "";
+  const cleaned = body.replace(/\r\n/g, "\n").trim();
+  return cleaned.length > 800 ? `${cleaned.slice(0, 797)}...` : cleaned;
+}
+function safeGitHubUrl(raw, fallback) {
+  if (typeof raw === "string" && /^https:\/\/github\.com\//i.test(raw.trim())) return raw.trim();
+  return fallback;
+}
+async function fetchRemoteReleaseInfo({ owner, repo, currentVersion, fetchImpl }) {
+  const fallbackUrl = `https://github.com/${owner}/${repo}/releases`;
+  const headers = {
+    "User-Agent": `agy-codex-bridge/${currentVersion}`,
+    Accept: "application/vnd.github+json"
+  };
+  let releaseErr = "";
+  try {
+    const res = await fetchWithTimeout(fetchImpl, `https://api.github.com/repos/${owner}/${repo}/releases/latest`, { headers });
+    if (res.ok) {
+      const data = await res.json();
+      const parsed = parseSemver(data?.tag_name || data?.name);
+      if (parsed) {
+        return {
+          latest_version: parsed.normalized,
+          tag_name: typeof data.tag_name === "string" && /^v?[0-9A-Za-z._-]+$/.test(data.tag_name) ? data.tag_name : `v${parsed.normalized}`,
+          release_url: safeGitHubUrl(data.html_url, fallbackUrl),
+          release_notes: trimReleaseNotes(data.body),
+          published_at: typeof data.published_at === "string" ? data.published_at : "",
+          source: "github-release"
+        };
+      }
+      releaseErr = "Release tag is not a valid semver";
+    } else {
+      releaseErr = `GitHub Releases HTTP ${res.status}`;
+    }
+  } catch (err) {
+    releaseErr = err?.message || String(err);
+  }
+  try {
+    const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/main/plugin.json`;
+    const res = await fetchWithTimeout(fetchImpl, rawUrl, { headers: { "User-Agent": headers["User-Agent"] } });
+    if (res.ok) {
+      const data = await res.json();
+      const parsed = parseSemver(data?.version);
+      if (parsed) {
+        return {
+          latest_version: parsed.normalized,
+          tag_name: `v${parsed.normalized}`,
+          release_url: fallbackUrl,
+          release_notes: "",
+          published_at: "",
+          source: "github-main"
+        };
+      }
+    }
+    throw new Error(`raw plugin.json HTTP ${res.status}`);
+  } catch (err) {
+    throw new Error(releaseErr || err?.message || String(err));
+  }
+}
+async function checkForUpdate({
+  pluginRoot,
+  dataDir,
+  runningVersion,
+  force = false,
+  ttlMs = DEFAULT_TTL_MS,
+  fetchImpl = globalThis.fetch,
+  nowFn = Date.now,
+  configDir
+}) {
+  const manifest = readPluginManifest(pluginRoot);
+  const currentVersion = manifest.version;
+  const effectiveRunning = parseSemver(runningVersion)?.normalized || currentVersion;
+  const repo = parseGitHubRepo(manifest.repository);
+  const repoSlug = `${repo.owner}/${repo.repo}`;
+  const defaultReleaseUrl = `https://github.com/${repoSlug}/releases`;
+  const install = detectInstallMode(pluginRoot, { configDir });
+  const cacheFile = path.join(dataDir, "update-check.json");
+  const now = nowFn();
+  const cached2 = readUpdateCache(cacheFile);
+  const buildResult = (remote, { fromCache = false, error: error62 = "" } = {}) => {
+    const latest = remote?.latest_version ? parseSemver(remote.latest_version)?.normalized || null : null;
+    const hasUpdate = Boolean(latest && (compareSemver(latest, currentVersion) ?? 0) > 0);
+    const restartRequired = (compareSemver(currentVersion, effectiveRunning) ?? 0) > 0;
+    return {
+      current_version: currentVersion,
+      running_version: effectiveRunning,
+      latest_version: latest,
+      tag_name: remote?.tag_name || (latest ? `v${latest}` : null),
+      has_update: hasUpdate,
+      restart_required: restartRequired,
+      install_mode: install.mode,
+      can_auto_update: install.canAutoUpdate,
+      release_url: safeGitHubUrl(remote?.release_url, defaultReleaseUrl),
+      release_notes: remote?.release_notes || "",
+      published_at: remote?.published_at || "",
+      checked_at: remote?.checked_at || now,
+      source: fromCache ? "cache" : remote?.source || void 0,
+      ...error62 ? { error: error62 } : {}
+    };
+  };
+  if (!force && cached2 && cached2.repo === repoSlug && typeof cached2.checked_at === "number" && now - cached2.checked_at < ttlMs && cached2.latest_version) {
+    return buildResult(cached2, { fromCache: true });
+  }
+  try {
+    const remote = await fetchRemoteReleaseInfo({ ...repo, currentVersion, fetchImpl });
+    const record2 = { ...remote, repo: repoSlug, checked_at: now };
+    writeUpdateCache(cacheFile, record2);
+    return buildResult(record2);
+  } catch (err) {
+    return buildResult(cached2 && cached2.repo === repoSlug ? cached2 : null, {
+      fromCache: Boolean(cached2 && cached2.repo === repoSlug),
+      error: err?.message || String(err)
+    });
+  }
+}
+async function runGit(execFileImpl, repoDir, args, timeout = 3e4) {
+  const { stdout, stderr } = await execFileImpl("git", ["-C", repoDir, ...args], {
+    timeout,
+    windowsHide: true,
+    maxBuffer: 4 * 1024 * 1024
+  });
+  return { stdout: String(stdout || ""), stderr: String(stderr || "") };
+}
+function validateRequiredFiles(dir) {
+  for (const rel of REQUIRED_RUNTIME_FILES) {
+    const full = path.join(dir, rel);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      throw new Error(`\u5347\u7EA7\u5305\u7F3A\u5C11\u5FC5\u8981\u6587\u4EF6: ${rel}`);
+    }
+  }
+}
+function validateExtractedTree(rootDir, expectedName, expectedVersion, currentVersion) {
+  const realRoot = fs.realpathSync(rootDir);
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) {
+        throw new Error(`\u5B89\u5168\u6821\u9A8C\u5931\u8D25\uFF1A\u5347\u7EA7\u5305\u5305\u542B\u7B26\u53F7\u94FE\u63A5 (${path.relative(realRoot, full)})`);
+      }
+      if (!st.isFile() && !st.isDirectory()) {
+        throw new Error(`\u5B89\u5168\u6821\u9A8C\u5931\u8D25\uFF1A\u5347\u7EA7\u5305\u5305\u542B\u4E0D\u652F\u6301\u7684\u6761\u76EE (${path.relative(realRoot, full)})`);
+      }
+      if (!isWithinDir(realRoot, path.resolve(full))) {
+        throw new Error("\u5B89\u5168\u6821\u9A8C\u5931\u8D25\uFF1A\u5347\u7EA7\u5305\u8DEF\u5F84\u8D8A\u754C");
+      }
+      if (st.isDirectory()) walk(full);
+    }
+  };
+  walk(realRoot);
+  validateRequiredFiles(realRoot);
+  const manifest = readPluginManifest(realRoot);
+  if (manifest.name !== expectedName) {
+    throw new Error(`\u5347\u7EA7\u5305\u63D2\u4EF6\u540D\u4E0D\u5339\u914D (${manifest.name})`);
+  }
+  if (expectedVersion && manifest.version !== expectedVersion) {
+    throw new Error(`\u5347\u7EA7\u5305\u7248\u672C (${manifest.version}) \u4E0E\u76EE\u6807\u7248\u672C (${expectedVersion}) \u4E0D\u4E00\u81F4`);
+  }
+  if ((compareSemver(manifest.version, currentVersion) ?? 0) <= 0) {
+    throw new Error(`\u5347\u7EA7\u5305\u7248\u672C (${manifest.version}) \u672A\u9AD8\u4E8E\u5F53\u524D\u7248\u672C (${currentVersion})`);
+  }
+  return manifest;
+}
+function listTreeFiles(rootDir, skipTopNames = /* @__PURE__ */ new Set()) {
+  const files = /* @__PURE__ */ new Set();
+  const dirs = [];
+  const walk = (dir, relBase = "") => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = relBase ? path.join(relBase, entry.name) : entry.name;
+      if (!relBase && skipTopNames.has(entry.name)) continue;
+      if (COPY_SKIP_NAMES.has(entry.name) || entry.name.endsWith(".pyc")) continue;
+      const full = path.join(dir, entry.name);
+      const st = fs.lstatSync(full);
+      if (st.isDirectory()) {
+        dirs.push(rel);
+        walk(full, rel);
+      } else if (st.isFile()) {
+        files.add(rel);
+      }
+    }
+  };
+  if (fs.existsSync(rootDir)) walk(rootDir);
+  return { files, dirs };
+}
+function copyFilteredTree(srcDir, dstDir, skipTopNames = /* @__PURE__ */ new Set()) {
+  const { files } = listTreeFiles(srcDir, skipTopNames);
+  for (const rel of files) {
+    const src = path.join(srcDir, rel);
+    const dst = path.join(dstDir, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(dst, fs.statSync(src).mode & 511);
+      } catch {
+      }
+    }
+  }
+  return files;
+}
+function syncPluginDirectory(srcDir, dstDir, { preserve = /* @__PURE__ */ new Set([INSTALL_MARKER, "node_modules", ".git"]) } = {}) {
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-codex-bridge-bak-"));
+  try {
+    const oldTree = listTreeFiles(dstDir, preserve);
+    copyFilteredTree(dstDir, backupDir, preserve);
+    try {
+      const newFiles = copyFilteredTree(srcDir, dstDir, preserve);
+      for (const oldRel of oldTree.files) {
+        if (!newFiles.has(oldRel)) {
+          fs.rmSync(path.join(dstDir, oldRel), { force: true });
+        }
+      }
+      for (const oldDir of [...oldTree.dirs].sort((a, b) => b.length - a.length)) {
+        const full = path.join(dstDir, oldDir);
+        try {
+          if (fs.existsSync(full) && fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+        } catch {
+        }
+      }
+    } catch (syncErr) {
+      try {
+        const currentTree = listTreeFiles(dstDir, preserve);
+        const restored = copyFilteredTree(backupDir, dstDir, preserve);
+        for (const rel of currentTree.files) {
+          if (!restored.has(rel)) fs.rmSync(path.join(dstDir, rel), { force: true });
+        }
+      } catch {
+      }
+      throw syncErr;
+    }
+  } finally {
+    fs.rmSync(backupDir, { recursive: true, force: true });
+  }
+}
+async function downloadGitHubArchive(urls, destPath, { fetchImpl }) {
+  let lastErr = null;
+  for (const initialUrl of urls) {
+    try {
+      let currentUrl = initialUrl;
+      let res = null;
+      for (let hop = 0; hop < 6; hop++) {
+        const parsed = new URL(currentUrl);
+        if (parsed.protocol !== "https:" || !ALLOWED_ARCHIVE_HOSTS.has(parsed.hostname.toLowerCase())) {
+          throw new Error(`\u5B89\u5168\u62E6\u622A\uFF1A\u4E0D\u5141\u8BB8\u7684\u4E0B\u8F7D\u57DF\u540D (${parsed.hostname})`);
+        }
+        res = await fetchWithTimeout(fetchImpl, currentUrl, {
+          redirect: "manual",
+          headers: { "User-Agent": "agy-codex-bridge-updater" }
+        }, DOWNLOAD_TIMEOUT_MS);
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get("location");
+          if (!loc) throw new Error(`\u4E0B\u8F7D\u91CD\u5B9A\u5411\u7F3A\u5C11\u76EE\u6807\u5730\u5740 (HTTP ${res.status})`);
+          currentUrl = new URL(loc, currentUrl).toString();
+          continue;
+        }
+        break;
+      }
+      if (!res || !res.ok) {
+        const status = res?.status ?? 0;
+        lastErr = new Error(`\u4E0B\u8F7D\u5347\u7EA7\u5305\u5931\u8D25 (HTTP ${status})`);
+        if (status === 404) continue;
+        throw lastErr;
+      }
+      const contentLength = Number(res.headers.get("content-length") || 0);
+      if (contentLength > MAX_ARCHIVE_BYTES) {
+        throw new Error("\u5347\u7EA7\u5305\u4F53\u79EF\u8D85\u51FA\u5B89\u5168\u4E0A\u9650 (25MB)");
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0) throw new Error("\u4E0B\u8F7D\u7684\u5347\u7EA7\u5305\u4E3A\u7A7A");
+      if (buf.length > MAX_ARCHIVE_BYTES) throw new Error("\u5347\u7EA7\u5305\u4F53\u79EF\u8D85\u51FA\u5B89\u5168\u4E0A\u9650 (25MB)");
+      fs.writeFileSync(destPath, buf);
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("\u4E0B\u8F7D\u5347\u7EA7\u5305\u5931\u8D25");
+}
+async function extractArchive(execFileImpl, archivePath, stagingDir, isWin) {
+  if (!isWin) {
+    await execFileImpl("tar", ["-xzf", archivePath, "-C", stagingDir], { timeout: 3e4, windowsHide: true });
+    return;
+  }
+  try {
+    await execFileImpl("tar", ["-xf", archivePath, "-C", stagingDir], { timeout: 3e4, windowsHide: true });
+  } catch {
+    const ps = `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${stagingDir.replace(/'/g, "''")}' -Force`;
+    await execFileImpl("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 45e3, windowsHide: true });
+  }
+}
+async function applyUpdate({
+  pluginRoot,
+  dataDir,
+  runningVersion,
+  targetVersion,
+  fetchImpl = globalThis.fetch,
+  execFileImpl = execFileAsync,
+  nowFn = Date.now,
+  configDir,
+  platform = process.platform
+}) {
+  const status = await checkForUpdate({
+    pluginRoot,
+    dataDir,
+    runningVersion,
+    force: true,
+    fetchImpl,
+    nowFn,
+    configDir
+  });
+  if (status.error && !status.latest_version) {
+    throw new Error(`\u68C0\u6D4B\u8FDC\u7AEF\u7248\u672C\u5931\u8D25\uFF1A${status.error}`);
+  }
+  if (!status.has_update || !status.latest_version) {
+    return {
+      ok: true,
+      already_up_to_date: true,
+      from_version: status.current_version,
+      to_version: status.current_version,
+      install_mode: status.install_mode,
+      restart_required: status.restart_required,
+      status
+    };
+  }
+  if (targetVersion) {
+    const parsedTarget = parseSemver(targetVersion);
+    if (!parsedTarget || parsedTarget.normalized !== status.latest_version) {
+      throw new Error(`\u76EE\u6807\u7248\u672C\u6821\u9A8C\u5931\u8D25\uFF08\u671F\u671B ${status.latest_version}\uFF09`);
+    }
+  }
+  const install = detectInstallMode(pluginRoot, { configDir });
+  if (!install.canAutoUpdate) {
+    throw new Error("\u5F53\u524D\u5B89\u88C5\u76EE\u5F55\u4E0D\u53EF\u81EA\u52A8\u5199\u5165\uFF0C\u8BF7\u624B\u52A8\u66F4\u65B0\u63D2\u4EF6\u3002");
+  }
+  const fromVersion = status.current_version;
+  const manifestBefore = readPluginManifest(pluginRoot);
+  const repo = parseGitHubRepo(manifestBefore.repository);
+  if (install.mode === "git" || install.mode === "git-copy") {
+    const { stdout: porcelain } = await runGit(execFileImpl, install.repoDir, ["status", "--porcelain"]);
+    if (porcelain.trim()) {
+      const err = new Error("\u672C\u5730\u4ED3\u5E93\u5B58\u5728\u672A\u63D0\u4EA4\u6539\u52A8\uFF0C\u5DF2\u53D6\u6D88\u81EA\u52A8\u5347\u7EA7\u4EE5\u9632\u8986\u76D6\u4EE3\u7801\u3002\u8BF7\u5148\u63D0\u4EA4\u6216\u6682\u5B58\u540E\u518D\u8BD5\u3002");
+      err.code = "dirty_worktree";
+      throw err;
+    }
+    const { stdout: branchOut } = await runGit(execFileImpl, install.repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (branchOut.trim() === "HEAD") {
+      throw new Error("\u5F53\u524D\u4ED3\u5E93\u5904\u4E8E\u6E38\u79BB HEAD \u72B6\u6001\uFF0C\u8BF7\u5148\u5207\u6362\u5230\u6B63\u5E38\u5206\u652F\u518D\u5347\u7EA7\u3002");
+    }
+    let upstreamRef = "";
+    try {
+      const { stdout: upOut } = await runGit(execFileImpl, install.repoDir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+      upstreamRef = upOut.trim();
+    } catch {
+      throw new Error("\u5F53\u524D\u5206\u652F\u672A\u7ED1\u5B9A\u8FDC\u7AEF\u8DDF\u8E2A\u5206\u652F\uFF0C\u8BF7\u624B\u52A8\u6267\u884C git pull \u66F4\u65B0\u3002");
+    }
+    const remoteName = upstreamRef.split("/")[0] || "origin";
+    if (!/^[A-Za-z0-9._-]+$/.test(remoteName)) {
+      throw new Error(`\u8FDC\u7AEF\u540D\u79F0\u65E0\u6548 (${remoteName})\uFF0C\u8BF7\u624B\u52A8\u6267\u884C git pull \u66F4\u65B0\u3002`);
+    }
+    await runGit(execFileImpl, install.repoDir, ["fetch", "--tags", remoteName]);
+    await runGit(execFileImpl, install.repoDir, ["pull", "--ff-only"]);
+    validateRequiredFiles(install.repoDir);
+    const pulledManifest = readPluginManifest(install.repoDir);
+    if ((compareSemver(pulledManifest.version, fromVersion) ?? 0) <= 0) {
+      throw new Error(`\u5DF2\u62C9\u53D6\u8FDC\u7AEF\u5206\u652F\uFF0C\u4F46\u5F53\u524D\u5206\u652F plugin.json \u7248\u672C\u4ECD\u4E3A v${pulledManifest.version}\uFF08\u76EE\u6807 v${status.latest_version}\uFF09\u3002\u8BF7\u68C0\u67E5\u6240\u5728\u5206\u652F\u3002`);
+    }
+    if (install.mode === "git-copy" && install.syncTarget) {
+      syncPluginDirectory(install.repoDir, install.syncTarget);
+    }
+  } else if (install.mode === "standalone") {
+    const isWin = platform === "win32";
+    const ext = isWin ? "zip" : "tar.gz";
+    const tag = status.tag_name && /^v?[0-9A-Za-z._-]+$/.test(status.tag_name) ? status.tag_name : `v${status.latest_version}`;
+    const urls = [`https://github.com/${repo.owner}/${repo.repo}/archive/refs/tags/${tag}.${ext}`];
+    if (status.source === "github-main") {
+      urls.push(`https://github.com/${repo.owner}/${repo.repo}/archive/refs/heads/main.${ext}`);
+    }
+    const workTmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-codex-bridge-upd-"));
+    try {
+      const archivePath = path.join(workTmp, `release.${ext}`);
+      const stagingDir = path.join(workTmp, "stage");
+      fs.mkdirSync(stagingDir, { recursive: true });
+      await downloadGitHubArchive(urls, archivePath, { fetchImpl });
+      await extractArchive(execFileImpl, archivePath, stagingDir, isWin);
+      const entries = fs.readdirSync(stagingDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+      const extractedRoot = entries.length === 1 && fs.existsSync(path.join(stagingDir, entries[0].name, "plugin.json")) ? path.join(stagingDir, entries[0].name) : fs.existsSync(path.join(stagingDir, "plugin.json")) ? stagingDir : null;
+      if (!extractedRoot) {
+        throw new Error("\u5347\u7EA7\u5305\u7ED3\u6784\u65E0\u6548\uFF1A\u672A\u627E\u5230 plugin.json");
+      }
+      validateExtractedTree(extractedRoot, manifestBefore.name, status.latest_version, fromVersion);
+      syncPluginDirectory(extractedRoot, install.syncTarget);
+    } finally {
+      fs.rmSync(workTmp, { recursive: true, force: true });
+    }
+  }
+  const afterManifest = readPluginManifest(pluginRoot);
+  const toVersion = afterManifest.version;
+  const refreshed = await checkForUpdate({
+    pluginRoot,
+    dataDir,
+    runningVersion,
+    force: false,
+    ttlMs: DEFAULT_TTL_MS,
+    fetchImpl,
+    nowFn,
+    configDir
+  });
+  return {
+    ok: true,
+    already_up_to_date: false,
+    from_version: fromVersion,
+    to_version: toVersion,
+    install_mode: install.mode,
+    restart_required: (compareSemver(toVersion, parseSemver(runningVersion)?.normalized || fromVersion) ?? 0) > 0,
+    status: refreshed
+  };
+}
+
+// server.mjs
+var execFileAsync2 = promisify2(execFile2);
+var __dirname = path2.dirname(fileURLToPath(import.meta.url));
 var PLUGIN_ROOT = __dirname;
-while (!fs.existsSync(path.join(PLUGIN_ROOT, "plugin.json"))) {
-  const parent = path.dirname(PLUGIN_ROOT);
+while (!fs2.existsSync(path2.join(PLUGIN_ROOT, "plugin.json"))) {
+  const parent = path2.dirname(PLUGIN_ROOT);
   if (parent === PLUGIN_ROOT) throw new Error("Cannot locate plugin.json above the server entry point");
   PLUGIN_ROOT = parent;
 }
-var CODEX_CTL = path.join(PLUGIN_ROOT, "skills", "agy-codex-bridge", "scripts", "codex_ctl.py");
-var BOARD_HTML_PATH = process.env.CODEX_BOARD_HTML || path.join(PLUGIN_ROOT, "mcp-app", "dist", "board.html");
+var CODEX_CTL = path2.join(PLUGIN_ROOT, "skills", "agy-codex-bridge", "scripts", "codex_ctl.py");
+var BOARD_HTML_PATH = process.env.CODEX_BOARD_HTML || path2.join(PLUGIN_ROOT, "mcp-app", "dist", "board.html");
+var RUNNING_VERSION = readPluginManifest(PLUGIN_ROOT).version;
 var APP_URI = "ui://agy-codex-bridge/board.html";
 function parseDataDir() {
   for (const arg of process.argv.slice(2)) {
     if (arg.startsWith("--data_dir=")) return arg.slice("--data_dir=".length);
   }
-  return process.env.CODEX_BOARD_DATA_DIR || path.join(os.homedir(), ".gemini", "config", "plugin-data", "agy-codex-bridge");
+  return process.env.CODEX_BOARD_DATA_DIR || path2.join(os2.homedir(), ".gemini", "config", "plugin-data", "agy-codex-bridge");
 }
 var DATA_DIR = parseDataDir();
-var TASKS_FILE = path.join(DATA_DIR, "tasks.json");
-var ARENAS_FILE = path.join(DATA_DIR, "arenas.json");
-var PREFS_FILE = path.join(DATA_DIR, "prefs.json");
-var SUMMARY_CACHE_FILE = path.join(DATA_DIR, "rollout-summary-cache.json");
+var TASKS_FILE = path2.join(DATA_DIR, "tasks.json");
+var ARENAS_FILE = path2.join(DATA_DIR, "arenas.json");
+var PREFS_FILE = path2.join(DATA_DIR, "prefs.json");
+var SUMMARY_CACHE_FILE = path2.join(DATA_DIR, "rollout-summary-cache.json");
 var prefs = loadPrefs();
 var notifiedEvents = /* @__PURE__ */ new Set();
 var activeChildren = /* @__PURE__ */ new Map();
 var liveLogBuffers = /* @__PURE__ */ new Map();
 var workerSequence = 0;
-var CODEX_HOME = path.resolve((process.env.CODEX_HOME || path.join(os.homedir(), ".codex")).replace(/^~(?=$|[\\/])/, os.homedir()));
+var CODEX_HOME = path2.resolve((process.env.CODEX_HOME || path2.join(os2.homedir(), ".codex")).replace(/^~(?=$|[\\/])/, os2.homedir()));
 var threadSummaryCache = loadSummaryCache();
-var hasSavedSummaries = [...threadSummaryCache.keys()].some((file2) => file2.startsWith(path.join(CODEX_HOME, "sessions") + path.sep));
+var hasSavedSummaries = [...threadSummaryCache.keys()].some((file2) => file2.startsWith(path2.join(CODEX_HOME, "sessions") + path2.sep));
 var threadTimelineCache = /* @__PURE__ */ new Map();
 var gitChangesCache = /* @__PURE__ */ new Map();
 var ROLLOUT_BLOCK_SIZE = 65536;
@@ -36803,16 +37373,16 @@ function readRootModelConfig(raw) {
   return values;
 }
 function readModelCatalog() {
-  const cfgPath = path.join(CODEX_HOME, "config.toml");
-  const cachePath = path.join(CODEX_HOME, "models_cache.json");
+  const cfgPath = path2.join(CODEX_HOME, "config.toml");
+  const cachePath = path2.join(CODEX_HOME, "models_cache.json");
   let cfgStat = null;
   let cacheStat = null;
   try {
-    cfgStat = fs.statSync(cfgPath);
+    cfgStat = fs2.statSync(cfgPath);
   } catch {
   }
   try {
-    cacheStat = fs.statSync(cachePath);
+    cacheStat = fs2.statSync(cachePath);
   } catch {
   }
   const key = [cfgStat, cacheStat].map((stat) => stat ? `${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}` : "0").join("|");
@@ -36821,7 +37391,7 @@ function readModelCatalog() {
   let defaultEffort = "";
   if (cfgStat) {
     try {
-      const values = readRootModelConfig(fs.readFileSync(cfgPath, "utf8"));
+      const values = readRootModelConfig(fs2.readFileSync(cfgPath, "utf8"));
       defaultModel = values.get("model") ?? "";
       defaultEffort = normalizeEffort(values.get("model_reasoning_effort")) ?? "";
     } catch {
@@ -36831,7 +37401,7 @@ function readModelCatalog() {
   const seen = /* @__PURE__ */ new Set();
   if (cacheStat) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+      const parsed = JSON.parse(fs2.readFileSync(cachePath, "utf8"));
       const list = Array.isArray(parsed?.models) ? parsed.models : Array.isArray(parsed) ? parsed : [];
       for (const item of list) {
         const candidate = item?.slug ?? item?.id ?? item?.model;
@@ -36858,7 +37428,7 @@ var hasWarmSessionIndex = false;
 var warmScanPromise;
 function loadPrefs() {
   try {
-    const data = JSON.parse(fs.readFileSync(PREFS_FILE, "utf8"));
+    const data = JSON.parse(fs2.readFileSync(PREFS_FILE, "utf8"));
     return {
       notifications_enabled: typeof data.notifications_enabled === "boolean" ? data.notifications_enabled : true,
       locale_override: ["auto", "zh-CN", "en"].includes(data.locale_override) ? data.locale_override : "auto"
@@ -36880,13 +37450,13 @@ function parseJsonLines(text) {
   return events;
 }
 function sessionNames() {
-  const index = path.join(CODEX_HOME, "session_index.jsonl");
-  const stat = fs.statSync(index, { throwIfNoEntry: false });
+  const index = path2.join(CODEX_HOME, "session_index.jsonl");
+  const stat = fs2.statSync(index, { throwIfNoEntry: false });
   if (!stat) {
     sessionNamesCache = { mtimeMs: -1, size: -1, names: /* @__PURE__ */ new Map() };
   } else if (stat.mtimeMs !== sessionNamesCache.mtimeMs || stat.size !== sessionNamesCache.size) {
     const names = /* @__PURE__ */ new Map();
-    for (const event of parseJsonLines(fs.readFileSync(index, "utf8"))) {
+    for (const event of parseJsonLines(fs2.readFileSync(index, "utf8"))) {
       if (event.id && typeof event.thread_name === "string") names.set(String(event.id), event.thread_name);
     }
     sessionNamesCache = { mtimeMs: stat.mtimeMs, size: stat.size, names };
@@ -37015,7 +37585,7 @@ function writeTargets(name, raw) {
           i++;
         } else if (!/^\d*>>?&\d+$/.test(part[i])) words.push(unquote(part[i]));
       }
-      const cmd = path.basename(words[0] || "");
+      const cmd = path2.basename(words[0] || "");
       const readonly2 = ["rg", "grep"].includes(cmd) || cmd === "git" && words[1] === "grep" || cmd === "sed" && words.includes("-n");
       if (!readonly2) {
         code.push(part.join(" "));
@@ -37111,8 +37681,8 @@ function readTurnContext(event) {
 function shadowGuardAlert(state, task = {}) {
   const meta3 = { ...state.meta, ...task };
   const readonly2 = ["research", "review"].includes(meta3.role);
-  const allowed = Array.isArray(meta3.allowed_files) && meta3.allowed_files.length ? new Set(meta3.allowed_files.map((file2) => path.resolve(meta3.cwd || ".", file2))) : null;
-  const files = readonly2 || allowed ? Array.from(state.files).filter((file2) => readonly2 || !allowed.has(path.resolve(meta3.cwd || ".", file2))) : [];
+  const allowed = Array.isArray(meta3.allowed_files) && meta3.allowed_files.length ? new Set(meta3.allowed_files.map((file2) => path2.resolve(meta3.cwd || ".", file2))) : null;
+  const files = readonly2 || allowed ? Array.from(state.files).filter((file2) => readonly2 || !allowed.has(path2.resolve(meta3.cwd || ".", file2))) : [];
   if (files.length) return { level: "danger", kind: "scope_violation", files, title: "\u8D8A\u754C\u4FEE\u6539\u8B66\u544A", detail: `\u68C0\u6D4B\u5230\u4FEE\u6539\u8303\u56F4\u5916\u7684\u6587\u4EF6\uFF1A${files.join(", ")}` };
   if (state.failures >= 3) return { level: "danger", kind: "doom_loop", count: state.failures, title: "\u7591\u4F3C\u8FDE\u7EED\u62A5\u9519\u6B7B\u5FAA\u73AF", detail: `\u672C\u8F6E\u6700\u8FD1\u8FDE\u7EED ${state.failures} \u6B21\u547D\u4EE4\u5931\u8D25\uFF1A${state.lastFailure}` };
   return null;
@@ -37207,7 +37777,7 @@ function rolloutCacheMatches(entry, stat) {
 function loadSummaryCache() {
   const cache = /* @__PURE__ */ new Map();
   try {
-    const data = JSON.parse(fs.readFileSync(SUMMARY_CACHE_FILE, "utf8"));
+    const data = JSON.parse(fs2.readFileSync(SUMMARY_CACHE_FILE, "utf8"));
     if (data.version !== 1) return cache;
     for (const [file2, saved] of Object.entries(data.entries || {})) {
       const { ino, mtimeMs, size, summary, guard } = saved || {};
@@ -37242,10 +37812,10 @@ function scheduleSummaryCacheSave() {
           guard: { meta: meta3, failures, files: [...files], lastCommand, lastFailure, turnContext, partial: partial2 }
         };
       }
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs2.mkdirSync(DATA_DIR, { recursive: true });
       const tmp = SUMMARY_CACHE_FILE + "." + process.pid + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }), { mode: 384 });
-      fs.renameSync(tmp, SUMMARY_CACHE_FILE);
+      fs2.writeFileSync(tmp, JSON.stringify({ version: 1, entries }), { mode: 384 });
+      fs2.renameSync(tmp, SUMMARY_CACHE_FILE);
     } catch {
     }
   }, 300);
@@ -37254,7 +37824,7 @@ function scheduleSummaryCacheSave() {
 function readRolloutBytes(fd, start, end, scratch) {
   const bytes = scratch ? scratch.subarray(0, end - start) : Buffer.allocUnsafe(end - start);
   for (let offset = 0; offset < bytes.length; ) {
-    const count = fs.readSync(fd, bytes, offset, bytes.length - offset, start + offset);
+    const count = fs2.readSync(fd, bytes, offset, bytes.length - offset, start + offset);
     if (!count) throw new Error("Rollout changed while being read");
     offset += count;
   }
@@ -37414,11 +37984,11 @@ function cachedRollout(file2, stat, names, tracked) {
     tracked.get(id)
   );
   if (!rolloutCacheMatches(entry, stat) || needsGuardReplay) {
-    const fd = fs.openSync(file2, "r");
+    const fd = fs2.openSync(file2, "r");
     try {
       entry = readRolloutEntry(fd, file2, stat, names, tracked, entry);
     } finally {
-      fs.closeSync(fd);
+      fs2.closeSync(fd);
     }
     threadSummaryCache.set(file2, entry);
     threadTimelineCache.delete(file2);
@@ -37429,11 +37999,11 @@ function cachedRollout(file2, stat, names, tracked) {
 function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, archived = false } = {}) {
   const names = sessionNames();
   const tracked = new Map(loadTrackedTasks().filter((task) => task.thread_id).map((task) => [task.thread_id, task]));
-  const sessionRoot = path.join(CODEX_HOME, archived ? "archived_sessions" : "sessions");
+  const sessionRoot = path2.join(CODEX_HOME, archived ? "archived_sessions" : "sessions");
   function* walk(dir) {
-    if (!fs.existsSync(dir)) return;
-    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file2 = path.join(dir, item.name);
+    if (!fs2.existsSync(dir)) return;
+    for (const item of fs2.readdirSync(dir, { withFileTypes: true })) {
+      const file2 = path2.join(dir, item.name);
       if (item.isDirectory()) yield* walk(file2);
       else if (item.isFile() && /^rollout-.*\.jsonl$/.test(item.name)) yield file2;
     }
@@ -37444,13 +38014,13 @@ function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, arch
   let processed = false;
   for (const file2 of walk(sessionRoot)) {
     try {
-      let stat = fs.statSync(file2, { throwIfNoEntry: false });
+      let stat = fs2.statSync(file2, { throwIfNoEntry: false });
       if (!stat) continue;
       if (!rolloutCacheMatches(threadSummaryCache.get(file2), stat)) {
         if (processed && performance.now() - sliceStarted >= 4) {
           yield;
           sliceStarted = performance.now();
-          stat = fs.statSync(file2, { throwIfNoEntry: false });
+          stat = fs2.statSync(file2, { throwIfNoEntry: false });
           if (!stat) continue;
         }
         processed = true;
@@ -37463,7 +38033,7 @@ function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, arch
     }
   }
   for (const file2 of threadSummaryCache.keys()) {
-    if (file2.startsWith(sessionRoot + path.sep) && !present.has(file2)) {
+    if (file2.startsWith(sessionRoot + path2.sep) && !present.has(file2)) {
       threadSummaryCache.delete(file2);
       threadTimelineCache.delete(file2);
       summaryCacheDirty = true;
@@ -37471,7 +38041,7 @@ function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, arch
   }
   scheduleSummaryCacheSave();
   summaries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const normCwd = cwd ? fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd) : null;
+  const normCwd = cwd ? fs2.existsSync(cwd) ? fs2.realpathSync(cwd) : path2.resolve(cwd) : null;
   const q = query?.trim().toLowerCase();
   const seen = /* @__PURE__ */ new Map();
   const indexedIds = /* @__PURE__ */ new Set();
@@ -37486,7 +38056,7 @@ function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, arch
     metrics.total_input_tokens += summary.token_stats?.input_tokens || 0;
     metrics.total_cached_tokens += summary.token_stats?.cached_input_tokens || 0;
     if (!includeAll && summary.is_subthread) continue;
-    if (normCwd && (summary.cwd && fs.existsSync(summary.cwd) ? fs.realpathSync(summary.cwd) : summary.cwd) !== normCwd) continue;
+    if (normCwd && (summary.cwd && fs2.existsSync(summary.cwd) ? fs2.realpathSync(summary.cwd) : summary.cwd) !== normCwd) continue;
     if (q && !`${summary.thread_id} ${summary.thread_name} ${summary.cwd} ${summary.last_reply_preview}`.toLowerCase().includes(q)) continue;
     seen.set(summary.thread_id, summary);
   }
@@ -37535,8 +38105,8 @@ function gitChanges(cwd, { force = false } = {}) {
 async function readGitChanges(cwd) {
   try {
     const outputs = await Promise.all([
-      execFileAsync("git", ["-c", "core.quotepath=false", "-C", cwd, "status", "--short"], { timeout: 5e3 }),
-      ...[[], ["--cached"]].map((extra) => execFileAsync("git", ["-C", cwd, "diff", ...extra, "--relative", "--numstat", "-z", "--"], { timeout: 5e3 }))
+      execFileAsync2("git", ["-c", "core.quotepath=false", "-C", cwd, "status", "--short"], { timeout: 5e3 }),
+      ...[[], ["--cached"]].map((extra) => execFileAsync2("git", ["-C", cwd, "diff", ...extra, "--relative", "--numstat", "-z", "--"], { timeout: 5e3 }))
     ]);
     const stats = /* @__PURE__ */ new Map();
     for (const { stdout } of outputs.slice(1)) {
@@ -37561,7 +38131,7 @@ async function readGitChanges(cwd) {
 }
 function loadTrackedTasks() {
   try {
-    const raw = fs.readFileSync(TASKS_FILE, "utf8");
+    const raw = fs2.readFileSync(TASKS_FILE, "utf8");
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -37569,10 +38139,10 @@ function loadTrackedTasks() {
   }
 }
 function saveTrackedTasks(tasks) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs2.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${TASKS_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(tasks.slice(0, 50), null, 2), "utf8");
-  fs.renameSync(tmp, TASKS_FILE);
+  fs2.writeFileSync(tmp, JSON.stringify(tasks.slice(0, 50), null, 2), "utf8");
+  fs2.renameSync(tmp, TASKS_FILE);
 }
 function upsertTrackedTask(entry) {
   const tasks = loadTrackedTasks();
@@ -37644,7 +38214,7 @@ function resolvePythonCommand() {
       const candidates = pythonCandidates();
       for (const candidate of candidates) {
         try {
-          await execFileAsync(candidate.cmd, [...candidate.prefixArgs, "-c", PYTHON_PROBE_SCRIPT], {
+          await execFileAsync2(candidate.cmd, [...candidate.prefixArgs, "-c", PYTHON_PROBE_SCRIPT], {
             timeout: 5e3,
             windowsHide: true
           });
@@ -37661,7 +38231,7 @@ function resolvePythonCommand() {
 }
 async function execPython(args, options) {
   const py = await resolvePythonCommand();
-  return execFileAsync(py.cmd, [...py.prefixArgs, ...args], options);
+  return execFileAsync2(py.cmd, [...py.prefixArgs, ...args], options);
 }
 async function runCtl(args, timeoutMs = 15e3) {
   let stdout;
@@ -37700,20 +38270,20 @@ ${details.join("\n") || err.message}`, { cause: err });
 function findCodexBin() {
   const candidates = [
     process.env.CODEX_BIN,
-    ...(process.env.PATH || "").split(path.delimiter).flatMap((dir) => (process.platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"]).map((name) => path.join(dir, name))),
+    ...(process.env.PATH || "").split(path2.delimiter).flatMap((dir) => (process.platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"]).map((name) => path2.join(dir, name))),
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
     "/Applications/Codex.app/Contents/Resources/codex",
     "/opt/homebrew/bin/codex",
     "/usr/local/bin/codex",
-    path.join(os.homedir(), ".npm-global", "bin", "codex"),
-    path.join(os.homedir(), ".local", "bin", "codex"),
-    ...process.env.APPDATA ? [path.join(process.env.APPDATA, "npm", "codex.cmd")] : [],
-    ...process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, "npm", "codex.cmd"), path.join(process.env.LOCALAPPDATA, "Programs", "codex", "codex.exe")] : []
+    path2.join(os2.homedir(), ".npm-global", "bin", "codex"),
+    path2.join(os2.homedir(), ".local", "bin", "codex"),
+    ...process.env.APPDATA ? [path2.join(process.env.APPDATA, "npm", "codex.cmd")] : [],
+    ...process.env.LOCALAPPDATA ? [path2.join(process.env.LOCALAPPDATA, "npm", "codex.cmd"), path2.join(process.env.LOCALAPPDATA, "Programs", "codex", "codex.exe")] : []
   ].filter(Boolean);
   for (const c of candidates) {
     try {
-      fs.accessSync(c, fs.constants.X_OK);
+      fs2.accessSync(c, fs2.constants.X_OK);
       return c;
     } catch {
     }
@@ -37727,7 +38297,7 @@ function parseGitFiles(cwd, lines) {
     let rel = line.slice(3).trim();
     if (rel.includes(" -> ")) rel = rel.split(" -> ").pop().trim();
     rel = rel.replace(/^"|"$/g, "");
-    const abs = path.resolve(cwd, rel);
+    const abs = path2.resolve(cwd, rel);
     return { code, rel, abs, uri: pathToFileURL(abs).href };
   }).filter((f) => f.rel);
 }
@@ -37761,7 +38331,7 @@ function taskMetadata(summary, meta3) {
     thread_name: meta3?.label || summary.thread_name,
     role,
     role_label: WORKER_ROLES[role].label,
-    label: meta3?.label || summary.thread_name || path.basename(summary.cwd || "") || summary.thread_id.slice(0, 8),
+    label: meta3?.label || summary.thread_name || path2.basename(summary.cwd || "") || summary.thread_id.slice(0, 8),
     model: summary.model ?? meta3?.model ?? null,
     effort: summary.model ? summary.effort ?? null : meta3?.effort ?? null,
     originator_kind: summary.originator_kind ?? "cli",
@@ -37860,7 +38430,7 @@ async function buildTaskList({ cwd, query, limit = 150, archived = false } = {})
     if (!projMap.has(dir)) {
       projMap.set(dir, {
         cwd: dir,
-        name: t.cwd ? path.basename(t.cwd) : "\u672A\u6307\u5B9A\u76EE\u5F55",
+        name: t.cwd ? path2.basename(t.cwd) : "\u672A\u6307\u5B9A\u76EE\u5F55",
         running_count: 0,
         total_count: 0,
         latest_mtime: 0
@@ -37886,7 +38456,7 @@ async function buildTaskList({ cwd, query, limit = 150, archived = false } = {})
 }
 var server = new McpServer({
   name: "agy-codex-bridge",
-  version: "0.2.0"
+  version: RUNNING_VERSION
 });
 server.registerResource(
   "codex-board-ui",
@@ -37898,7 +38468,7 @@ server.registerResource(
     _meta: { ui: { prefersBorder: false } }
   },
   async () => {
-    const html = fs.existsSync(BOARD_HTML_PATH) ? fs.readFileSync(BOARD_HTML_PATH, "utf8") : "<html><body><h3>board.html not built yet</h3></body></html>";
+    const html = fs2.existsSync(BOARD_HTML_PATH) ? fs2.readFileSync(BOARD_HTML_PATH, "utf8") : "<html><body><h3>board.html not built yet</h3></body></html>";
     return {
       contents: [
         {
@@ -37912,18 +38482,18 @@ server.registerResource(
 );
 function hasUsableSavedSessionIndex() {
   if (!hasSavedSummaries) return false;
-  const sessionRoot = path.join(CODEX_HOME, "sessions");
-  if (!fs.existsSync(sessionRoot)) return false;
+  const sessionRoot = path2.join(CODEX_HOME, "sessions");
+  if (!fs2.existsSync(sessionRoot)) return false;
   let hits = 0;
   let misses = 0;
   const walk = (dir) => {
-    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file2 = path.join(dir, item.name);
+    for (const item of fs2.readdirSync(dir, { withFileTypes: true })) {
+      const file2 = path2.join(dir, item.name);
       if (item.isDirectory()) {
         walk(file2);
         if (misses > 4) return;
       } else if (item.isFile() && /^rollout-.*\.jsonl$/.test(item.name)) {
-        const stat = fs.statSync(file2, { throwIfNoEntry: false });
+        const stat = fs2.statSync(file2, { throwIfNoEntry: false });
         if (!stat) continue;
         if (rolloutCacheMatches(threadSummaryCache.get(file2), stat)) hits++;
         else if (++misses > 4) return;
@@ -38038,14 +38608,14 @@ server.registerTool(
     let command = findCodexBin();
     const args = ["unarchive", thread_id];
     if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command)) {
-      const launcher = path.join(path.dirname(command), "node_modules", "@openai", "codex", "bin", "codex.js");
-      if (!fs.existsSync(launcher)) throw new Error("Cannot resolve the npm Codex launcher; reinstall @openai/codex or set CODEX_BIN to codex.exe");
+      const launcher = path2.join(path2.dirname(command), "node_modules", "@openai", "codex", "bin", "codex.js");
+      if (!fs2.existsSync(launcher)) throw new Error("Cannot resolve the npm Codex launcher; reinstall @openai/codex or set CODEX_BIN to codex.exe");
       command = process.execPath;
       args.unshift(launcher);
     }
-    await execFileAsync(command, args, { timeout: 15e3, windowsHide: true });
+    await execFileAsync2(command, args, { timeout: 15e3, windowsHide: true });
     if (loadTrackedTasks().some((task) => task.thread_id === thread_id)) upsertTrackedTask({ thread_id, archived: false });
-    const archivedRoot = path.join(CODEX_HOME, "archived_sessions") + path.sep;
+    const archivedRoot = path2.join(CODEX_HOME, "archived_sessions") + path2.sep;
     for (const [file2, entry] of threadSummaryCache) {
       if (file2.startsWith(archivedRoot) && entry.summary?.thread_id === thread_id) {
         threadSummaryCache.delete(file2);
@@ -38077,10 +38647,10 @@ server.registerTool(
   },
   async ({ notifications_enabled, locale_override }) => {
     const next = { notifications_enabled: notifications_enabled ?? prefs.notifications_enabled, locale_override: locale_override ?? prefs.locale_override };
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs2.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = `${PREFS_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
-    fs.renameSync(tmp, PREFS_FILE);
+    fs2.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
+    fs2.renameSync(tmp, PREFS_FILE);
     prefs = next;
     return { content: [{ type: "text", text: "\u5DF2\u4FDD\u5B58\u770B\u677F\u504F\u597D" }], structuredContent: { ...prefs } };
   }
@@ -38102,7 +38672,7 @@ server.registerTool(
       const mac3 = process.platform === "darwin";
       const script = "on run argv\n  display notification (item 2 of argv) with title (item 1 of argv)\nend run";
       try {
-        execFile(
+        execFile2(
           mac3 ? "/usr/bin/osascript" : "notify-send",
           mac3 ? ["-e", script, "--", title, body] : ["--", title, body],
           { timeout: 3e3, windowsHide: true },
@@ -38163,7 +38733,7 @@ async function readThreadTimeline(thread_id, limit = 40, { refreshGit = false } 
     if (summary.archived) {
       const script = "import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; print(json.dumps(codex_ctl.read_thread_timeline(sys.argv[2],limit=int(sys.argv[3])),ensure_ascii=False))";
       timelinePromise = execPython(
-        ["-c", script, path.dirname(CODEX_CTL), file2, String(limit)],
+        ["-c", script, path2.dirname(CODEX_CTL), file2, String(limit)],
         { timeout: 15e3, maxBuffer: 8 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } }
       ).then(({ stdout }) => JSON.parse(stdout));
     } else timelinePromise = runCtl(["timeline", "--thread", summary.thread_id, "--limit", String(limit), "--json"]);
@@ -38281,7 +38851,7 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } }
   },
   async ({ cwd, keep_recent = 3 }) => {
-    const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
+    const resolvedCwd = path2.resolve(cwd.replace(/^~(?=$|\/)/, os2.homedir()));
     const threads = listRolloutThreads({ cwd: resolvedCwd, limit: 0, includeAll: true });
     const history = threads.filter((t) => t.status !== "running" && !activeChildren.has(t.thread_id)).sort((a, b) => b.mtime - a.mtime);
     const archived_ids = [];
@@ -38363,8 +38933,8 @@ ${message}`;
       const args = ["queue", "--thread", thread_id, "--message", boardMessage];
       if (resume) args.push("--resume");
       if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command)) {
-        const launcher = path.join(path.dirname(command), "node_modules", "@openai", "codex", "bin", "codex.js");
-        if (!fs.existsSync(launcher)) throw new Error("Cannot resolve the npm Codex launcher; reinstall @openai/codex or set CODEX_BIN to codex.exe");
+        const launcher = path2.join(path2.dirname(command), "node_modules", "@openai", "codex", "bin", "codex.js");
+        if (!fs2.existsSync(launcher)) throw new Error("Cannot resolve the npm Codex launcher; reinstall @openai/codex or set CODEX_BIN to codex.exe");
         command = process.execPath;
         args.unshift(launcher);
       }
@@ -38374,7 +38944,7 @@ ${message}`;
       }
       let stdout, stderr;
       try {
-        ({ stdout, stderr } = await execFileAsync(command, args, { timeout: 2e4, windowsHide: true }));
+        ({ stdout, stderr } = await execFileAsync2(command, args, { timeout: 2e4, windowsHide: true }));
       } catch (err) {
         if (err?.code === "E2BIG" || err?.code === "ENAMETOOLONG") {
           throw new Error(`message_too_long: \u961F\u5217\u547D\u4EE4\u884C\u8D85\u51FA\u7CFB\u7EDF\u957F\u5EA6\u9650\u5236\uFF0C\u8BF7\u7F29\u77ED\u6D88\u606F\u6216\u4F7F\u7528\u65E0\u5934\u4F1A\u8BDD/\u63A5\u529B\uFF08\u901A\u8FC7 stdin \u4F20\u9012\uFF09\u3002`, { cause: err });
@@ -38543,8 +39113,8 @@ async function spawnTask(args) {
 }
 async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, worktree = false, model, effort, handoff_from, allowed_files, arena_id, arena_side, resume_thread_id }) {
   if (effort !== void 0 && !VALID_EFFORTS.includes(effort)) throw new Error(`Invalid effort: ${effort}`);
-  const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
-  if (!fs.existsSync(resolvedCwd)) {
+  const resolvedCwd = path2.resolve(cwd.replace(/^~(?=$|\/)/, os2.homedir()));
+  if (!fs2.existsSync(resolvedCwd)) {
     throw new Error(`Directory does not exist: ${resolvedCwd}`);
   }
   const effectiveSandbox = sandbox || WORKER_ROLES[role]?.defaultSandbox || "workspace-write";
@@ -38580,8 +39150,8 @@ ${message}`;
   cmdArgs.push("-");
   let command = codexBin;
   if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(codexBin)) {
-    const launcher = path.join(path.dirname(codexBin), "node_modules", "@openai", "codex", "bin", "codex.js");
-    if (!fs.existsSync(launcher)) {
+    const launcher = path2.join(path2.dirname(codexBin), "node_modules", "@openai", "codex", "bin", "codex.js");
+    if (!fs2.existsSync(launcher)) {
       const error62 = "Cannot resolve the npm Codex launcher; reinstall @openai/codex or set CODEX_BIN to codex.exe";
       upsertTrackedTask({ local_id: localId, status: "failed", error: error62 });
       throw new Error(error62);
@@ -38684,21 +39254,21 @@ ${message}`;
   return payload;
 }
 function loadArenas() {
-  if (!fs.existsSync(ARENAS_FILE)) return [];
-  const arenas = JSON.parse(fs.readFileSync(ARENAS_FILE, "utf8"));
+  if (!fs2.existsSync(ARENAS_FILE)) return [];
+  const arenas = JSON.parse(fs2.readFileSync(ARENAS_FILE, "utf8"));
   if (!Array.isArray(arenas)) throw new Error("arenas.json must contain an array");
   return arenas;
 }
 function saveArenas(arenas) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs2.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${ARENAS_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(arenas, null, 2), "utf8");
-  fs.renameSync(tmp, ARENAS_FILE);
+  fs2.writeFileSync(tmp, JSON.stringify(arenas, null, 2), "utf8");
+  fs2.renameSync(tmp, ARENAS_FILE);
 }
 async function gitNumstat(cwd, baseRef = "HEAD") {
   const [{ stdout: diff }, { stdout: untracked }] = await Promise.all([
-    execFileAsync("git", ["-C", cwd, "diff", baseRef, "--numstat", "-z", "--"], { timeout: 5e3 }),
-    execFileAsync("git", ["-C", cwd, "ls-files", "--others", "--exclude-standard", "-z"], { timeout: 5e3 })
+    execFileAsync2("git", ["-C", cwd, "diff", baseRef, "--numstat", "-z", "--"], { timeout: 5e3 }),
+    execFileAsync2("git", ["-C", cwd, "ls-files", "--others", "--exclude-standard", "-z"], { timeout: 5e3 })
   ]);
   let added = 0, deleted = 0, changed_count = 0;
   const records = diff.split("\0");
@@ -38711,10 +39281,10 @@ async function gitNumstat(cwd, baseRef = "HEAD") {
     deleted += minus === "-" ? 0 : Number(minus);
   }
   for (const file2 of untracked.split("\0").filter(Boolean)) {
-    const stat = fs.lstatSync(path.join(cwd, file2));
+    const stat = fs2.lstatSync(path2.join(cwd, file2));
     if (!stat.isFile()) continue;
     changed_count++;
-    const bytes = fs.readFileSync(path.join(cwd, file2));
+    const bytes = fs2.readFileSync(path2.join(cwd, file2));
     if (!bytes.includes(0)) {
       for (const byte of bytes) if (byte === 10) added++;
       if (bytes.length && bytes.at(-1) !== 10) added++;
@@ -38771,7 +39341,7 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } }
   },
   async ({ cwd, prompt, title, role_a = "dev", role_b = "dev", model_a, model_b, effort_a, effort_b, note_a, note_b }) => {
-    const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
+    const resolvedCwd = path2.resolve(cwd.replace(/^~(?=$|\/)/, os2.homedir()));
     const arena_id = `arena-${Date.now().toString(36)}`;
     const prep = await runCtl(["arena-prep", "--cwd", resolvedCwd, "--arena-id", arena_id, "--json"]);
     const arena = {
@@ -38952,6 +39522,51 @@ server.registerTool(
     }
     saveArenas(loadArenas().map((entry) => entry.arena_id === arena_id ? arena : entry));
     return { content: [{ type: "text", text: `Arena ${arena.status}` }], structuredContent: { ...arena, ...result } };
+  }
+);
+var updateInProgress = false;
+server.registerTool(
+  "app_check_update",
+  {
+    title: "Check Plugin Update",
+    description: "App-only tool to check GitHub for a newer release of agy-codex-bridge.",
+    inputSchema: { force: external_exports.boolean().optional() },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  async ({ force = false }) => {
+    const status = await checkForUpdate({
+      pluginRoot: PLUGIN_ROOT,
+      dataDir: DATA_DIR,
+      runningVersion: RUNNING_VERSION,
+      force
+    });
+    const text = status.has_update ? `Update available: v${status.current_version} -> v${status.latest_version}` : `Up to date: v${status.current_version}`;
+    return { content: [{ type: "text", text }], structuredContent: status };
+  }
+);
+server.registerTool(
+  "app_apply_update",
+  {
+    title: "Apply Plugin Update",
+    description: "App-only tool to safely upgrade agy-codex-bridge to the latest verified release.",
+    inputSchema: { target_version: external_exports.string().min(1).optional() },
+    _meta: { ui: { visibility: ["app"] } }
+  },
+  async ({ target_version }) => {
+    if (updateInProgress) throw new Error("\u5347\u7EA7\u6B63\u5728\u8FDB\u884C\u4E2D\uFF0C\u8BF7\u7A0D\u5019\u3002");
+    updateInProgress = true;
+    try {
+      const result = await applyUpdate({
+        pluginRoot: PLUGIN_ROOT,
+        dataDir: DATA_DIR,
+        runningVersion: RUNNING_VERSION,
+        targetVersion: target_version
+      });
+      const text = result.already_up_to_date ? `Already on v${result.to_version}` : `Updated v${result.from_version} -> v${result.to_version}`;
+      return { content: [{ type: "text", text }], structuredContent: result };
+    } finally {
+      updateInProgress = false;
+    }
   }
 );
 var transport = new StdioServerTransport();

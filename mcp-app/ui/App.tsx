@@ -13,6 +13,7 @@ export function App() {
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [arenaOpen, setArenaOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
@@ -92,6 +93,12 @@ export function App() {
           sidebarWidth={sidebarWidth}
           onOpenNewTask={() => setSpawnOpen(true)}
           onOpenPalette={() => setPaletteOpen(true)}
+          onOpenUpdate={() => {
+            setUpdateOpen(true);
+            if (!board.updateStatus?.has_update && !board.updateStatus?.restart_required) {
+              void board.checkUpdate(true, true);
+            }
+          }}
           onStartResize={handleStartResize}
           onStepResize={handleStepResize}
           onResetResize={handleResetResize}
@@ -148,6 +155,8 @@ export function App() {
         onArenaOpenChange={setArenaOpen}
         paletteOpen={paletteOpen}
         onPaletteOpenChange={setPaletteOpen}
+        updateOpen={updateOpen}
+        onUpdateOpenChange={setUpdateOpen}
         confirm={confirm}
         onCloseConfirm={() => setConfirm(null)}
       />

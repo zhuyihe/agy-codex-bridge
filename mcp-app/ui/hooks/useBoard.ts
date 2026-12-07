@@ -3,8 +3,11 @@ import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from
 import { z } from "zod";
 import { formatDuration, originKind, runtimeSummary, statusLabel, taskDisplayTitle } from "../helpers";
 import { getLocale, setLocale, t, type LocaleOverride } from "../i18n";
-import { ROLE_META, type TaskItem, type ThreadDetail, type WorkerRole } from "../types";
+import { ROLE_META, type TaskItem, type ThreadDetail, type UpdateStatus, type WorkerRole } from "../types";
 import type { ActionResult, BoardController, SpawnArenaInput, SpawnTaskInput } from "./boardContract";
+
+declare const __APP_VERSION__: string;
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.1";
 
 type BoardData = Pick<BoardController, "tasks" | "projects" | "metrics" | "modelCatalog" | "doctor">;
 type Prefs = { notifications_enabled?: boolean; locale_override?: LocaleOverride };
@@ -28,6 +31,7 @@ const initialState = {
   metrics: null as BoardController["metrics"],
   modelCatalog: { default_model: "", default_effort: "", models: [] } as BoardController["modelCatalog"],
   doctor: null as BoardController["doctor"],
+  updateStatus: null as BoardController["updateStatus"],
   arenas: [] as BoardController["arenas"],
   arenaDetails: {} as BoardController["arenaDetails"],
   arenaDetailErrors: {} as BoardController["arenaDetailErrors"],
@@ -60,6 +64,8 @@ const initialState = {
   arenaSpawning: false,
   arenaResolving: false,
   arenaJudging: false,
+  checkingUpdate: false,
+  applyingUpdate: false,
   stopping: {} as BoardController["stopping"],
   handingOff: {} as BoardController["handingOff"],
   restoring: {} as BoardController["restoring"],
@@ -866,6 +872,60 @@ export function useBoard(): BoardController {
     }
   }
 
+  async function checkUpdate(force = false, silent = false): Promise<UpdateStatus | null> {
+    if (state.current.checkingUpdate) return state.current.updateStatus;
+    update({ checkingUpdate: true });
+    try {
+      const status = await callTool<UpdateStatus>("app_check_update", { force });
+      if (status) {
+        update({ updateStatus: status });
+        if (!silent && status.error) {
+          notifyToast(t("检查更新失败：{error}", { error: status.error }), true);
+        }
+        return status;
+      }
+      return null;
+    } catch (error) {
+      const msg = errorText(error);
+      if (!silent) notifyToast(t("检查更新失败：{error}", { error: msg }), true);
+      return null;
+    } finally {
+      update({ checkingUpdate: false });
+    }
+  }
+
+  async function applyUpdate(): Promise<ActionResult> {
+    if (state.current.applyingUpdate) return { ok: false };
+    update({ applyingUpdate: true });
+    try {
+      const target_version = state.current.updateStatus?.latest_version || undefined;
+      const res = await callTool<{
+        ok: boolean;
+        already_up_to_date?: boolean;
+        to_version?: string;
+        restart_required?: boolean;
+        status?: UpdateStatus;
+      }>("app_apply_update", target_version ? { target_version } : {});
+      if (res?.status) {
+        update({ updateStatus: res.status });
+      }
+      if (res?.already_up_to_date) {
+        notifyToast(t("当前已是最新版本"));
+        return { ok: true };
+      }
+      notifyToast(t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: res?.to_version || target_version || "" }));
+      return { ok: true };
+    } catch (error) {
+      const msg = errorText(error);
+      notifyToast(t("升级失败：{error}", { error: msg }), true);
+      // Sync latest cached version if GitHub published a newer release mid-flight
+      void checkUpdate(false, true);
+      return { ok: false, error: msg };
+    } finally {
+      update({ applyingUpdate: false });
+    }
+  }
+
   async function copyText(text: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -876,7 +936,7 @@ export function useBoard(): BoardController {
   }
 
   useEffect(() => {
-    const app = new App({ name: "Codex Tasks", version: "0.4.1" }, {});
+    const app = new App({ name: "Codex Tasks", version: UI_VERSION }, {});
     appRef.current = app;
     prefs.current.hostLocale = navigator.language;
     syncLocale();
@@ -911,6 +971,7 @@ export function useBoard(): BoardController {
               // A preference read failure should not prevent the board from loading.
             });
         await Promise.all([prefsPromise, refreshList(true)]);
+        if (appRef.current === app) void checkUpdate(false, true);
       } catch (error) {
         if (appRef.current === app && !state.current.tasks.length) {
           update({ initialSettled: true, listError: errorText(error) });
@@ -967,7 +1028,7 @@ export function useBoard(): BoardController {
     refreshList, refreshArchived, refreshDetail, refreshArenas, loadDiff,
     sendGuidance, stopThread, handoffThread, archiveThread, unarchiveThread, setThreadRole, cleanFolderHistory,
     spawnTask, spawnArena, resolveArena, judgeArena, askGeminiReview, askGuardIntervention, sendDiffReview,
-    openFileInPane, openExternalLink, toggleNotifications, toggleLocale, copyText, notifyToast, getEffortsForModel,
+    openFileInPane, openExternalLink, toggleNotifications, toggleLocale, checkUpdate, applyUpdate, copyText, notifyToast, getEffortsForModel,
   }), []);
 
   return { ...snapshot, ...actions };

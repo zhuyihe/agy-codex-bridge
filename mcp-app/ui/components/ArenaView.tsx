@@ -121,7 +121,7 @@ export function ArenaView({ board, onOpenNewArena, onRequestResolve }: ArenaView
             </Button>
           </div>
         ) : (
-          <div className="arena-content" data-glisse-backdrop="">
+          <div className="arena-content">
             {arena.cleaned === false && (
               <div className="guard-inline" role="alert">
                 <strong><AlertIcon className="ui-ico" /> {t("部分临时工作树或分支未清理")}</strong>

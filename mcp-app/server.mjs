@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { applyUpdate, checkForUpdate, readPluginManifest } from "./updater.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -18,6 +19,7 @@ while (!fs.existsSync(path.join(PLUGIN_ROOT, "plugin.json"))) {
 }
 const CODEX_CTL = path.join(PLUGIN_ROOT, "skills", "agy-codex-bridge", "scripts", "codex_ctl.py");
 const BOARD_HTML_PATH = process.env.CODEX_BOARD_HTML || path.join(PLUGIN_ROOT, "mcp-app", "dist", "board.html");
+const RUNNING_VERSION = readPluginManifest(PLUGIN_ROOT).version;
 const APP_URI = "ui://agy-codex-bridge/board.html";
 
 function parseDataDir() {
@@ -1269,7 +1271,7 @@ async function buildTaskList({ cwd, query, limit = 150, archived = false } = {})
 
 const server = new McpServer({
   name: "agy-codex-bridge",
-  version: "0.2.0",
+  version: RUNNING_VERSION,
 });
 
 server.registerResource(
@@ -2211,6 +2213,58 @@ server.registerTool(
   },
 );
 
+
+let updateInProgress = false;
+
+server.registerTool(
+  "app_check_update",
+  {
+    title: "Check Plugin Update",
+    description: "App-only tool to check GitHub for a newer release of agy-codex-bridge.",
+    inputSchema: { force: z.boolean().optional() },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ force = false }) => {
+    const status = await checkForUpdate({
+      pluginRoot: PLUGIN_ROOT,
+      dataDir: DATA_DIR,
+      runningVersion: RUNNING_VERSION,
+      force,
+    });
+    const text = status.has_update
+      ? `Update available: v${status.current_version} -> v${status.latest_version}`
+      : `Up to date: v${status.current_version}`;
+    return { content: [{ type: "text", text }], structuredContent: status };
+  },
+);
+
+server.registerTool(
+  "app_apply_update",
+  {
+    title: "Apply Plugin Update",
+    description: "App-only tool to safely upgrade agy-codex-bridge to the latest verified release.",
+    inputSchema: { target_version: z.string().min(1).optional() },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ target_version }) => {
+    if (updateInProgress) throw new Error("升级正在进行中，请稍候。");
+    updateInProgress = true;
+    try {
+      const result = await applyUpdate({
+        pluginRoot: PLUGIN_ROOT,
+        dataDir: DATA_DIR,
+        runningVersion: RUNNING_VERSION,
+        targetVersion: target_version,
+      });
+      const text = result.already_up_to_date
+        ? `Already on v${result.to_version}`
+        : `Updated v${result.from_version} -> v${result.to_version}`;
+      return { content: [{ type: "text", text }], structuredContent: result };
+    } finally {
+      updateInProgress = false;
+    }
+  },
+);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

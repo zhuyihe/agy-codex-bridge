@@ -1,7 +1,7 @@
 import type { Locale } from "../i18n";
 import type {
   Arena, BoardMetrics, DetailTab, DoctorReport, FilterMode, ModelCatalog,
-  ProjectGroup, TaskItem, ThreadDetail, ViewMode, WorkerRole,
+  ProjectGroup, TaskItem, ThreadDetail, UpdateStatus, ViewMode, WorkerRole,
 } from "../types";
 
 export interface SpawnTaskInput {
@@ -49,6 +49,7 @@ export interface BoardController {
   metrics: BoardMetrics | null;
   modelCatalog: ModelCatalog;
   doctor: DoctorReport | null;
+  updateStatus: UpdateStatus | null;
   arenas: Arena[];
   arenaDetails: Record<string, ThreadDetail>;
   arenaDetailErrors: Record<string, string>;
@@ -87,6 +88,8 @@ export interface BoardController {
   arenaSpawning: boolean;
   arenaResolving: boolean;
   arenaJudging: boolean;
+  checkingUpdate: boolean;
+  applyingUpdate: boolean;
   stopping: Record<string, boolean>;
   handingOff: Record<string, boolean>;
   restoring: Record<string, boolean>;
@@ -134,6 +137,8 @@ export interface BoardController {
   openExternalLink: (url: string) => Promise<void>;
   toggleNotifications: () => Promise<void>;
   toggleLocale: () => Promise<void>;
+  checkUpdate: (force?: boolean, silent?: boolean) => Promise<UpdateStatus | null>;
+  applyUpdate: () => Promise<ActionResult>;
   copyText: (text: string) => Promise<void>;
   notifyToast: (message: string, isErr?: boolean) => void;
   getEffortsForModel: (modelSlug: string, fallbackModel?: string) => string[];

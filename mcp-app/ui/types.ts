@@ -104,6 +104,23 @@ export interface DoctorReport {
   checks: { name: string; ok: boolean; detail: string; fix_hint: string }[];
 }
 
+export interface UpdateStatus {
+  current_version: string;
+  running_version: string;
+  latest_version: string | null;
+  tag_name?: string | null;
+  has_update: boolean;
+  restart_required: boolean;
+  install_mode: "git" | "git-copy" | "standalone" | "readonly";
+  can_auto_update: boolean;
+  release_url: string;
+  release_notes?: string;
+  published_at?: string;
+  checked_at: number;
+  source?: "github-release" | "github-main" | "cache";
+  error?: string;
+}
+
 export interface ProjectGroup {
   cwd: string;
   name: string;

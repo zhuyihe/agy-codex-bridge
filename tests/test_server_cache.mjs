@@ -11,6 +11,7 @@ import { performance } from "node:perf_hooks";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createRequire } from "node:module";
+import { applyUpdate, checkForUpdate, readPluginManifest } from "../mcp-app/updater.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { z } = createRequire(new URL("../mcp-app/package.json", import.meta.url))("zod");
@@ -160,6 +161,9 @@ try {
       }
     },
     StdioServerTransport: class {},
+    applyUpdate,
+    checkForUpdate,
+    readPluginManifest,
     setImmediate(callback) {
       if (pauseIndex) indexCallbacks.push(callback);
       else setImmediate(callback);

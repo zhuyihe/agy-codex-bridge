@@ -23,6 +23,8 @@ interface ModalsProps {
   onArenaOpenChange: (open: boolean) => void;
   paletteOpen: boolean;
   onPaletteOpenChange: (open: boolean) => void;
+  updateOpen: boolean;
+  onUpdateOpenChange: (open: boolean) => void;
   confirm: ConfirmState | null;
   onCloseConfirm: () => void;
 }
@@ -35,6 +37,8 @@ export function Modals({
   onArenaOpenChange,
   paletteOpen,
   onPaletteOpenChange,
+  updateOpen,
+  onUpdateOpenChange,
   confirm,
   onCloseConfirm,
 }: ModalsProps) {
@@ -262,6 +266,21 @@ export function Modals({
       { id: "refresh", label: t("刷新"), meta: "", search: "refresh reload 刷新", group: "actions" as const, run: () => void board.refreshList(true) },
       { id: "locale", label: t("切换语言"), meta: board.locale === "en" ? "EN → 中文" : "中文 → EN", search: "language locale 语言 en zh", group: "actions" as const, run: () => void board.toggleLocale() },
       { id: "notify", label: t(board.notificationsEnabled ? "静音通知" : "开启通知"), meta: "", search: "notify mute 通知 静音", group: "actions" as const, run: () => void board.toggleNotifications() },
+      {
+        id: "update",
+        label: t("检查更新"),
+        meta: board.updateStatus?.has_update && board.updateStatus.latest_version
+          ? `v${board.updateStatus.current_version} → v${board.updateStatus.latest_version}`
+          : (board.updateStatus?.current_version ? `v${board.updateStatus.current_version}` : ""),
+        search: "update upgrade version 更新 升级 版本",
+        group: "actions" as const,
+        run: () => {
+          onUpdateOpenChange(true);
+          if (!board.updateStatus?.has_update && !board.updateStatus?.restart_required) {
+            void board.checkUpdate(true, true);
+          }
+        },
+      },
     ];
     const sessions = Array.from(new Map([...board.archivedTasks, ...board.tasks].map((x) => [x.thread_id, x])).values()).map((x) => ({
       id: x.thread_id,
@@ -283,7 +302,12 @@ export function Modals({
         return Array.from(w).every((ch) => (pos = hay.indexOf(ch, pos + 1)) >= 0);
       });
     });
-  }, [board.tasks, board.archivedTasks, board.locale, board.notificationsEnabled, palQuery]);
+  }, [board.tasks, board.archivedTasks, board.locale, board.notificationsEnabled, board.updateStatus, palQuery]);
+
+  const [updateError, setUpdateError] = useState("");
+  useEffect(() => {
+    if (updateOpen) setUpdateError("");
+  }, [updateOpen]);
 
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState("");
@@ -615,6 +639,114 @@ export function Modals({
         }
       >
         {confirmError && <div className="modal-error dialog-error" role="alert">{confirmError}</div>}
+      </Dialog>
+
+      {/* Version Check & Auto-Upgrade Dialog */}
+      <Dialog
+        open={updateOpen}
+        onOpenChange={(open) => { if (!open && !board.applyingUpdate) onUpdateOpenChange(false); }}
+        title={
+          board.updateStatus?.restart_required
+            ? t("升级已完成")
+            : board.updateStatus?.has_update
+              ? t("发现新版本")
+              : t("版本与更新")
+        }
+        description={(() => {
+          const u = board.updateStatus;
+          if (!u || board.checkingUpdate) return t("正在检查最新版本...");
+          if (u.restart_required) {
+            return t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: u.current_version });
+          }
+          if (u.has_update && u.latest_version) {
+            return t("当前 v{current}，可升级至 v{latest}", { current: u.current_version, latest: u.latest_version });
+          }
+          if (u.error && !u.latest_version) {
+            return t("当前 v{version}（暂无法连接远端检查）", { version: u.current_version });
+          }
+          return t("当前已是最新版本 v{version}", { version: u.current_version });
+        })()}
+        actions={(() => {
+          const u = board.updateStatus;
+          if (u?.restart_required) {
+            return (
+              <Button variant="filled" onClick={() => onUpdateOpenChange(false)}>
+                {t("关闭")}
+              </Button>
+            );
+          }
+          if (u?.has_update && u.can_auto_update) {
+            return (
+              <>
+                <Button disabled={board.applyingUpdate} onClick={() => onUpdateOpenChange(false)}>
+                  {t("稍后")}
+                </Button>
+                {u.release_url && (
+                  <Button disabled={board.applyingUpdate} onClick={() => void board.openExternalLink(u.release_url)}>
+                    {t("发布说明")}
+                  </Button>
+                )}
+                <Button
+                  variant="filled"
+                  loading={board.applyingUpdate}
+                  onClick={async () => {
+                    setUpdateError("");
+                    const res = await board.applyUpdate();
+                    if (!res.ok && res.error) setUpdateError(res.error);
+                  }}
+                >
+                  {t("立即升级")}
+                </Button>
+              </>
+            );
+          }
+          return (
+            <>
+              <Button disabled={board.checkingUpdate} onClick={() => onUpdateOpenChange(false)}>
+                {t("关闭")}
+              </Button>
+              {u?.has_update && u.release_url ? (
+                <Button variant="filled" onClick={() => void board.openExternalLink(u.release_url)}>
+                  {t("查看发布页")}
+                </Button>
+              ) : (
+                <Button
+                  variant="filled"
+                  loading={board.checkingUpdate}
+                  onClick={() => {
+                    setUpdateError("");
+                    void board.checkUpdate(true, true);
+                  }}
+                >
+                  {t("重新检查")}
+                </Button>
+              )}
+            </>
+          );
+        })()}
+      >
+        {(() => {
+          const u = board.updateStatus;
+          const modeLabel = u?.install_mode === "git"
+            ? t("更新方式：Git 仓库快进拉取（自动跳过未提交修改）")
+            : u?.install_mode === "git-copy"
+              ? t("更新方式：Git 拉取并同步到插件目录")
+              : u?.install_mode === "standalone"
+                ? t("更新方式：从 GitHub 下载官方发布包自动覆盖")
+                : u?.install_mode === "readonly"
+                  ? t("当前安装目录只读，请前往发布页手动更新")
+                  : "";
+          const errText = updateError || u?.error || "";
+          return (
+            <div className="update-dialog-body">
+              {modeLabel && <div className="update-meta">{modeLabel}</div>}
+              {u?.release_notes && u.has_update && (
+                <pre className="update-notes">{u.release_notes}</pre>
+              )}
+              {errText && <div className="modal-error dialog-error" role="alert">{errText}</div>}
+            </div>
+          );
+        })()}
       </Dialog>
     </>
   );

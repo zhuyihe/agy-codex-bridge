@@ -24,7 +24,9 @@ export function formatDuration(ms?: number | null): string {
 }
 
 export function elapsedTime(startedAt: number): string {
-  const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+  if (!Number.isFinite(startedAt) || startedAt <= 0) return "";
+  const startedMs = startedAt < 1e12 ? startedAt * 1000 : startedAt;
+  const sec = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;

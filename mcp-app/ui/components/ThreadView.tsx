@@ -170,7 +170,7 @@ export function ThreadView({
           />
         </div>
         <ScrollArea className="stage-scroll" bar={64} foot={24}>
-          <div className="stage-paper" data-glisse-backdrop="">
+          <div className="stage-paper">
             {board.detailError ? (
               <div className="empty-state err">
                 <p>{t("读取失败：{error}", { error: board.detailError })}</p>
@@ -212,7 +212,7 @@ export function ThreadView({
         </div>
 
         <ScrollArea className="stage-scroll" bar={64} foot={24}>
-          <div className="home-canvas" data-glisse-backdrop="">
+          <div className="home-canvas">
             {loadingHome ? (
               <div className="boot-stage" role="status" aria-busy="true">
                 <Glass variant="regular" className="boot-emblem-glass" aria-hidden="true">
@@ -448,7 +448,7 @@ export function ThreadView({
         />
       </div>
 
-      {/* Pure White Reading ScrollArea — content smoothly refracts under top/bottom glass */}
+      {/* Pure White Reading ScrollArea */}
       <ScrollArea
         ref={scrollAreaRef}
         className="stage-scroll"
@@ -458,7 +458,6 @@ export function ThreadView({
       >
         <div
           className="stage-paper"
-          data-glisse-backdrop=""
           onClick={handleBodyClick}
           onKeyDown={handleBodyKeyDown}
         >

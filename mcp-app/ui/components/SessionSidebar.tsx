@@ -14,6 +14,8 @@ import {
   BellIcon, BellOffIcon, CommandIcon, GlobeIcon, PlusIcon, RefreshIcon, RestoreIcon, TrashIcon,
 } from "./Icons";
 
+declare const __APP_VERSION__: string;
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.1";
 const DEFAULT_VISIBLE_PER_FOLDER = 5;
 
 interface SessionSidebarProps {
@@ -21,6 +23,7 @@ interface SessionSidebarProps {
   sidebarWidth: number;
   onOpenNewTask: () => void;
   onOpenPalette: () => void;
+  onOpenUpdate: () => void;
   onRequestCleanFolder: (cwd: string, historyCount: number) => void;
   onStartResize: (e: React.PointerEvent<HTMLDivElement>) => void;
   onStepResize: (delta: number) => void;
@@ -32,12 +35,14 @@ export function SessionSidebar({
   sidebarWidth,
   onOpenNewTask,
   onOpenPalette,
+  onOpenUpdate,
   onRequestCleanFolder,
   onStartResize,
   onStepResize,
   onResetResize,
 }: SessionSidebarProps) {
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const [dismissedBanner, setDismissedBanner] = useState<string>("");
   const { isMobile, setOpenMobile } = useSidebar();
 
   // Touch nowTick so live timers tick smoothly every 1s
@@ -139,6 +144,66 @@ export function SessionSidebar({
 
       <ScrollArea className="sb-scroll" bar={118} foot={48}>
         <SidebarContent>
+          {(() => {
+            const u = board.updateStatus;
+            if (!u) return null;
+            if (u.restart_required && dismissedBanner !== `done:${u.current_version}`) {
+              return (
+                <div className="sb-update-banner updated" role="status">
+                  <button type="button" className="sb-update-info" onClick={onOpenUpdate}>
+                    <span className="sb-update-tag">{t("已更新")}</span>
+                    <span className="sb-update-text num">{t("已升级 v{version}，重开生效", { version: u.current_version })}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sb-update-close"
+                    aria-label={t("关闭")}
+                    onClick={() => setDismissedBanner(`done:${u.current_version}`)}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            }
+            if (u.has_update && u.latest_version && dismissedBanner !== u.latest_version) {
+              return (
+                <div className="sb-update-banner" role="status">
+                  <button type="button" className="sb-update-info" onClick={onOpenUpdate} title={t("查看发布说明")}>
+                    <span className="sb-update-tag">{t("新版")}</span>
+                    <span className="sb-update-text num">v{u.latest_version}</span>
+                  </button>
+                  <div className="sb-update-actions">
+                    <Button
+                      size="sm"
+                      variant="filled"
+                      loading={board.applyingUpdate}
+                      onClick={async () => {
+                        if (!u.can_auto_update) {
+                          if (u.release_url) void board.openExternalLink(u.release_url);
+                          else onOpenUpdate();
+                          return;
+                        }
+                        const res = await board.applyUpdate();
+                        if (!res.ok) onOpenUpdate();
+                      }}
+                    >
+                      {t(u.can_auto_update ? "立即升级" : "查看发布页")}
+                    </Button>
+                    <button
+                      type="button"
+                      className="sb-update-close"
+                      aria-label={t("稍后提醒")}
+                      disabled={board.applyingUpdate}
+                      onClick={() => setDismissedBanner(u.latest_version!)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+            return null;
+          })()}
           {isFirstLoad ? (
             <div className="sb-skeleton-wrap" aria-busy="true" aria-label={t("正在同步本地会话...")}>
               {[
@@ -308,9 +373,34 @@ export function SessionSidebar({
 
       <SidebarFooter>
         <div className="sb-foot-row">
-          <Button size="sm" icon={<CommandIcon />} aria-label={t("命令面板")} onClick={onOpenPalette}>
-            K
-          </Button>
+          <div className="sb-foot-left">
+            <Button size="sm" icon={<CommandIcon />} aria-label={t("命令面板")} onClick={onOpenPalette}>
+              K
+            </Button>
+            {(() => {
+              const u = board.updateStatus;
+              const cur = u?.current_version || UI_VERSION;
+              const hasUp = Boolean(u?.has_update && u.latest_version);
+              const needsRestart = Boolean(u?.restart_required);
+              const label = hasUp ? `↑ v${u!.latest_version}` : needsRestart ? `✓ v${cur}` : `v${cur}`;
+              const tip = hasUp
+                ? t("发现新版本 v{version}，点击升级", { version: u!.latest_version! })
+                : needsRestart
+                  ? t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: cur })
+                  : t("检查更新");
+              return (
+                <button
+                  type="button"
+                  className={`sb-ver-pill num${hasUp ? " has-update" : needsRestart ? " updated" : ""}`}
+                  title={tip}
+                  aria-label={tip}
+                  onClick={onOpenUpdate}
+                >
+                  {label}
+                </button>
+              );
+            })()}
+          </div>
           <div className="sb-foot-right">
             <Button
               size="sm"

@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.join(__dirname, "dist");
 fs.mkdirSync(outDir, { recursive: true });
+const pluginManifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "plugin.json"), "utf8"));
+const appVersion = typeof pluginManifest.version === "string" ? pluginManifest.version : "0.0.0";
 
 const jsResult = await esbuild.build({
   entryPoints: [path.join(__dirname, "ui", "main.tsx")],
@@ -17,6 +19,7 @@ const jsResult = await esbuild.build({
   target: ["es2022"],
   define: {
     "process.env.NODE_ENV": '"production"',
+    __APP_VERSION__: JSON.stringify(appVersion),
   },
 });
 
@@ -25,7 +28,7 @@ const glisseCss = fs.readFileSync(path.join(__dirname, "node_modules", "glisse",
 const appCss = fs.readFileSync(path.join(__dirname, "ui", "style.css"), "utf8");
 
 const html = `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-glisse-refraction="off">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
