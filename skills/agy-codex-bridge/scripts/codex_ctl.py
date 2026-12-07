@@ -839,7 +839,7 @@ class _RolloutWatcher:
                 self.poller = select.poll()
                 self.poller.register(self.inotify_fd, select.POLLIN)
                 self.mode = "inotify"
-            except (OSError, AttributeError):
+            except (OSError, AttributeError, TypeError):
                 self.close()
         elif sys.platform != "win32" and hasattr(select, "kqueue"):
             self.kq = select.kqueue()
@@ -2287,7 +2287,7 @@ def _arena_cleanup(repo: str, worktrees: List[str], branches: List[str]) -> Tupl
 def cmd_arena_prep(args: argparse.Namespace) -> int:
     if "/" in args.arena_id or "\\" in args.arena_id:
         raise ValueError("arena-id must be a directory name without path separators")
-    repo = _arena_git(os.path.abspath(os.path.expanduser(args.cwd)), "rev-parse", "--show-toplevel").stdout.strip()
+    repo = os.path.normpath(_arena_git(os.path.abspath(os.path.expanduser(args.cwd)), "rev-parse", "--show-toplevel").stdout.strip())
     head = _arena_git(repo, "rev-parse", "--verify", "HEAD", check=False)
     if head.returncode:
         raise ValueError("arena-prep requires a Git repository with at least one HEAD commit")
@@ -2320,7 +2320,7 @@ def cmd_arena_prep(args: argparse.Namespace) -> int:
 
 
 def cmd_arena_merge(args: argparse.Namespace) -> int:
-    repo = _arena_git(os.path.abspath(os.path.expanduser(args.repo)), "rev-parse", "--show-toplevel").stdout.strip()
+    repo = os.path.normpath(_arena_git(os.path.abspath(os.path.expanduser(args.repo)), "rev-parse", "--show-toplevel").stdout.strip())
     current_sha = _arena_git(repo, "rev-parse", "HEAD").stdout.strip()
     current_branch = _arena_git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout.strip() or current_sha
     if args.expected_branch and current_branch != args.expected_branch:
@@ -2368,7 +2368,7 @@ def cmd_arena_merge(args: argparse.Namespace) -> int:
 
 
 def cmd_arena_discard(args: argparse.Namespace) -> int:
-    repo = _arena_git(os.path.abspath(os.path.expanduser(args.repo)), "rev-parse", "--show-toplevel").stdout.strip()
+    repo = os.path.normpath(_arena_git(os.path.abspath(os.path.expanduser(args.repo)), "rev-parse", "--show-toplevel").stdout.strip())
     _arena_validate(repo, args.codex_home, args.worktree, args.branch)
     worktrees, branches, errors = _arena_cleanup(repo, args.worktree, args.branch)
     if errors:
@@ -2403,7 +2403,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             fd = _open_inotify(os.getcwd())
             os.close(fd)
             available, detail = True, "linux · inotify 实时监听可用"
-        except (OSError, AttributeError) as exc:
+        except (OSError, AttributeError, TypeError) as exc:
             available, detail = False, f"linux · inotify 不可用，使用 poll fallback：{exc}"
         checks.append({"name": "inotify", "ok": available, "detail": detail,
                        "fix_hint": "检查 libc 的 inotify 支持及进程文件监听额度。"})

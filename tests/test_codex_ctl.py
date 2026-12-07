@@ -1988,7 +1988,7 @@ class TestArenaCommands(unittest.TestCase):
         base_sha = self.git("rev-parse", "HEAD")
         arena = self.prepare()
         self.assertEqual(arena["status"], "prepared")
-        self.assertEqual(arena["repo"], str(self.repo))
+        self.assertEqual(os.path.realpath(arena["repo"]), os.path.realpath(self.repo))
         self.assertEqual(arena["base_branch"], "main")
         self.assertEqual(arena["base_sha"], base_sha)
         self.assertEqual(arena["arena_id"], "match")
@@ -2258,6 +2258,7 @@ class TestArenaCommands(unittest.TestCase):
 class TestInstallerPaths(unittest.TestCase):
     def run_installer(self, source, config, *flags):
         return subprocess.run(["node", str(source / "install.mjs"), *flags], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
                               env={**os.environ, "GEMINI_CONFIG_DIR": str(config)})
 
     def make_source(self, source):
