@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import {
-  Button, ScrollArea, SearchField, SegmentedControl, Sidebar, SidebarContent, SidebarFooter,
+  Button, ContextMenu, ScrollArea, SearchField, SegmentedControl, Sidebar, SidebarContent, SidebarFooter,
   SidebarGroup, SidebarGroupAction, SidebarGroupContent, SidebarGroupLabel, SidebarHeader,
   SidebarMenu, SidebarMenuAction, SidebarMenuButton, SidebarMenuItem, useSidebar,
 } from "glisse";
@@ -11,11 +11,11 @@ import { t } from "../i18n";
 import type { BoardController } from "../hooks/boardContract";
 import { ROLE_META, type FilterMode, type TaskItem, type ViewMode } from "../types";
 import {
-  CommandIcon, PlusIcon, RefreshIcon, RestoreIcon, SettingsIcon, TrashIcon,
+  ArchiveIcon, CommandIcon, MoreIcon, PlusIcon, RefreshIcon, RestoreIcon, SettingsIcon, StopIcon, TrashIcon,
 } from "./Icons";
 
 declare const __APP_VERSION__: string;
-const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.2";
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.3";
 const DEFAULT_VISIBLE_PER_FOLDER = 5;
 
 interface SessionSidebarProps {
@@ -26,6 +26,7 @@ interface SessionSidebarProps {
   onOpenSettings: () => void;
   onOpenUpdate: () => void;
   onRequestCleanFolder: (cwd: string, historyCount: number) => void;
+  onRequestDelete: (tid: string, title: string) => void;
   onStartResize: (e: React.PointerEvent<HTMLDivElement>) => void;
   onStepResize: (delta: number) => void;
   onResetResize: () => void;
@@ -39,12 +40,14 @@ export function SessionSidebar({
   onOpenSettings,
   onOpenUpdate,
   onRequestCleanFolder,
+  onRequestDelete,
   onStartResize,
   onStepResize,
   onResetResize,
 }: SessionSidebarProps) {
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [dismissedBanner, setDismissedBanner] = useState<string>("");
+  const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
   const { isMobile, setOpenMobile } = useSidebar();
 
   // Touch nowTick so live timers tick smoothly every 1s
@@ -279,14 +282,14 @@ export function SessionSidebar({
                   {board.filter !== "archived" && historyCnt > 5 && (
                     <SidebarGroupAction
                       className="sb-group-clean"
-                      aria-label={t("清理")}
-                      title={t("清理")}
+                      aria-label={t("归档旧会话")}
+                      title={t("归档旧会话")}
                       onClick={(e) => {
                         e.stopPropagation();
                         onRequestCleanFolder(dir, historyCnt);
                       }}
                     >
-                      <TrashIcon className="ui-ico" />
+                      <ArchiveIcon className="ui-ico" />
                     </SidebarGroupAction>
                   )}
                   <SidebarGroupContent>
@@ -305,44 +308,97 @@ export function SessionSidebar({
                           ? elapsedTime(item.turn_started_at)
                           : relativeAge(item.mtime);
 
+                        const rowTitle = taskDisplayTitle(item);
+                        const rowMenuItems: any[] = board.filter === "archived"
+                          ? [
+                              {
+                                label: t("恢复"),
+                                icon: <RestoreIcon />,
+                                disabled: Boolean(board.restoring[item.thread_id]),
+                                onSelect: () => void board.unarchiveThread(item.thread_id),
+                              },
+                              "separator",
+                              {
+                                label: t("永久删除"),
+                                icon: <TrashIcon />,
+                                destructive: true,
+                                onSelect: () => onRequestDelete(item.thread_id, rowTitle),
+                              },
+                            ]
+                          : [
+                              ...(item.stoppable && item.status === "running" ? [{
+                                label: t("停止"),
+                                icon: <StopIcon />,
+                                disabled: Boolean(board.stopping[item.thread_id]),
+                                onSelect: () => void board.stopThread(item.thread_id),
+                              }] : []),
+                              ...(!item.spawning ? [{
+                                label: t("归档"),
+                                icon: <ArchiveIcon />,
+                                onSelect: () => void board.archiveThread(item.thread_id),
+                              }] : []),
+                              ...((!item.spawning || (item.stoppable && item.status === "running")) ? ["separator"] : []),
+                              {
+                                label: t("永久删除"),
+                                icon: <TrashIcon />,
+                                destructive: true,
+                                onSelect: () => onRequestDelete(item.thread_id, rowTitle),
+                              },
+                            ];
+
                         return (
                           <SidebarMenuItem key={item.thread_id}>
-                            <SidebarMenuButton
-                              value={item.thread_id}
-                              size="lg"
-                              isActive={board.viewMode === "tasks" && board.selectedId === item.thread_id}
-                              onClick={() => handleSelectThread(item.thread_id)}
+                            <ContextMenu
+                              aria-label={t("更多操作")}
+                              className="sb-row-ctx"
+                              items={rowMenuItems}
+                              onOpenChange={(open) => setMenuOpenId((cur) => (open ? item.thread_id : cur === item.thread_id ? null : cur))}
                             >
-                              {dotCls && <span className={`pulse-dot sb-status-dot ${dotCls}`} aria-hidden="true" />}
-                              <div className="sb-row">
-                                <div className="sb-row-top">
-                                  <span className="sb-row-title">{taskDisplayTitle(item)}</span>
-                                  {board.filter !== "archived" && (
-                                    <span className="sb-row-time num">{timeText}</span>
-                                  )}
+                              <SidebarMenuButton
+                                value={item.thread_id}
+                                size="lg"
+                                isActive={board.viewMode === "tasks" && board.selectedId === item.thread_id}
+                                onClick={() => handleSelectThread(item.thread_id)}
+                              >
+                                {dotCls && <span className={`pulse-dot sb-status-dot ${dotCls}`} aria-hidden="true" />}
+                                <div className="sb-row">
+                                  <div className="sb-row-top">
+                                    <span className="sb-row-title">{rowTitle}</span>
+                                    {board.filter !== "archived" && (
+                                      <span className="sb-row-time num">{timeText}</span>
+                                    )}
+                                  </div>
+                                  <div className="sb-row-sub">
+                                    <span className="sb-row-meta">{subLeft}</span>
+                                    {showOrigin && (
+                                      <span className={`sb-origin-pill ${kind === "desktop" ? "desktop" : ""}`}>
+                                        {originLabel(item)}
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
-                                <div className="sb-row-sub">
-                                  <span className="sb-row-meta">{subLeft}</span>
-                                  {showOrigin && (
-                                    <span className={`sb-origin-pill ${kind === "desktop" ? "desktop" : ""}`}>
-                                      {originLabel(item)}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                            </SidebarMenuButton>
-                            {board.filter === "archived" && (
+                              </SidebarMenuButton>
                               <SidebarMenuAction
-                                aria-label={t("恢复")}
-                                title={t("恢复")}
+                                showOnHover
+                                className="sb-row-more"
+                                aria-label={t("更多操作")}
+                                title={t("更多操作")}
+                                aria-expanded={menuOpenId === item.thread_id}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  void board.unarchiveThread(item.thread_id);
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  e.currentTarget.dispatchEvent(new MouseEvent("contextmenu", {
+                                    bubbles: true,
+                                    cancelable: true,
+                                    button: 2,
+                                    clientX: rect.right,
+                                    clientY: rect.bottom + 4,
+                                  }));
                                 }}
                               >
-                                <RestoreIcon className="ui-ico" />
+                                <MoreIcon className="ui-ico" />
                               </SidebarMenuAction>
-                            )}
+                            </ContextMenu>
                           </SidebarMenuItem>
                         );
                       })}
@@ -388,7 +444,7 @@ export function SessionSidebar({
               const tip = hasUp
                 ? t("发现新版本 v{version}，点击升级", { version: u!.latest_version! })
                 : needsRestart
-                  ? t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: cur })
+                  ? t("已升级至 v{version}，请在插件页关闭再重开本插件生效", { version: cur })
                   : t("检查更新");
               return (
                 <button

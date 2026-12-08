@@ -113,6 +113,15 @@ export function App() {
               onConfirm: () => board.cleanFolderHistory(cwd),
             });
           }}
+          onRequestDelete={(tid, title) => {
+            setConfirm({
+              title: t("永久删除会话"),
+              description: t("确定永久删除「{title}」？此操作不可恢复。", { title }),
+              confirmLabel: t("确认删除"),
+              destructive: true,
+              onConfirm: () => board.deleteThread(tid),
+            });
+          }}
         />
 
         <SidebarInset>
@@ -142,6 +151,15 @@ export function App() {
                   description: title,
                   confirmLabel: t("确认接力?"),
                   onConfirm: () => board.handoffThread(tid),
+                });
+              }}
+              onRequestDelete={(tid, title) => {
+                setConfirm({
+                  title: t("永久删除会话"),
+                  description: t("确定永久删除「{title}」？此操作不可恢复。", { title }),
+                  confirmLabel: t("确认删除"),
+                  destructive: true,
+                  onConfirm: () => board.deleteThread(tid),
                 });
               }}
             />

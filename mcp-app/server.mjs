@@ -50,15 +50,19 @@ const activeChildren = new Map();
 const liveLogBuffers = new Map();
 let workerSequence = 0;
 const CODEX_HOME = path.resolve((process.env.CODEX_HOME || path.join(os.homedir(), ".codex")).replace(/^~(?=$|[\\/])/, os.homedir()));
-const threadSummaryCache = loadSummaryCache();
-const hasSavedSummaries = [...threadSummaryCache.keys()].some((file) => file.startsWith(path.join(CODEX_HOME, "sessions") + path.sep));
+const threadSummaryCache = new Map();
+let summaryCacheLoaded = false;
+let hasSavedSummaries = false;
 const threadTimelineCache = new Map();
 const gitChangesCache = new Map();
 const ROLLOUT_BLOCK_SIZE = 65536;
 const ROLLOUT_HEAD_LIMIT = 4 * ROLLOUT_BLOCK_SIZE;
 const START_MARKER = Buffer.from('"task_started"');
 const CONTEXT_MARKER = Buffer.from('"turn_context"');
-const anchorReadBuffer = Buffer.allocUnsafe(1024 * 1024 + CONTEXT_MARKER.length - 1);
+let anchorReadBuffer = null;
+function getAnchorReadBuffer() {
+  return anchorReadBuffer || (anchorReadBuffer = Buffer.allocUnsafe(1024 * 1024 + CONTEXT_MARKER.length - 1));
+}
 let summaryCacheDirty = false;
 let summaryCacheTimer;
 let sessionNamesCache = { mtimeMs: -1, size: -1, names: new Map() };
@@ -604,19 +608,21 @@ function rolloutCacheMatches(entry, stat) {
   return entry && entry.ino === stat.ino && entry.mtimeMs === stat.mtimeMs && entry.size === stat.size;
 }
 
-function loadSummaryCache() {
-  const cache = new Map();
+function ensureSummaryCacheLoaded() {
+  if (summaryCacheLoaded) return;
+  summaryCacheLoaded = true;
   try {
     const data = JSON.parse(fs.readFileSync(SUMMARY_CACHE_FILE, "utf8"));
-    if (data.version !== 1) return cache;
+    if (data.version !== 1) return;
+    const sessionPrefix = path.join(CODEX_HOME, "sessions") + path.sep;
     for (const [file, saved] of Object.entries(data.entries || {})) {
       const { ino, mtimeMs, size, summary, guard } = saved || {};
       if (summary?.rollout_path !== file || !Array.isArray(guard?.files) || !("sandbox_mode" in summary)) continue;
-      cache.set(file, { ino, mtimeMs, size, summary,
+      threadSummaryCache.set(file, { ino, mtimeMs, size, summary,
         guardState: { ...newShadowGuard(guard.meta), ...guard, files: new Set(guard.files) } });
+      if (file.startsWith(sessionPrefix)) hasSavedSummaries = true;
     }
   } catch {}
-  return cache;
 }
 
 function scheduleSummaryCacheSave() {
@@ -688,7 +694,7 @@ function findRolloutAnchors(fd, before, needStart, needContext) {
     const readSize = ROLLOUT_BLOCK_SIZE * (scanned === 0 ? 1 : scanned < 5 * ROLLOUT_BLOCK_SIZE ? 4 : 16);
     const low = Math.max(0, end - readSize);
     const readEnd = Math.min(before, end + CONTEXT_MARKER.length - 1);
-    const readAhead = readRolloutBytes(fd, low, readEnd, anchorReadBuffer);
+    const readAhead = readRolloutBytes(fd, low, readEnd, getAnchorReadBuffer());
     for (let high = end; high > low && (needStart || needContext);) {
       const base = Math.max(low, high - ROLLOUT_BLOCK_SIZE);
       const bytes = readAhead.subarray(base - low, high - low + CONTEXT_MARKER.length - 1);
@@ -809,6 +815,7 @@ function readRolloutEntry(fd, file, stat, names, tracked, previous) {
 }
 
 function cachedRollout(file, stat, names, tracked) {
+  ensureSummaryCacheLoaded();
   let entry = threadSummaryCache.get(file);
   const id = entry?.summary?.thread_id;
   const needsGuardReplay = entry?.guardState.partial && needsFullGuard(
@@ -826,6 +833,7 @@ function cachedRollout(file, stat, names, tracked) {
 }
 
 function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, archived = false } = {}) {
+  ensureSummaryCacheLoaded();
   const names = sessionNames();
   const tracked = new Map(loadTrackedTasks().filter((task) => task.thread_id).map((task) => [task.thread_id, task]));
   const sessionRoot = path.join(CODEX_HOME, archived ? "archived_sessions" : "sessions");
@@ -1329,6 +1337,7 @@ server.registerResource(
 );
 
 function hasUsableSavedSessionIndex() {
+  ensureSummaryCacheLoaded();
   if (!hasSavedSummaries) return false;
   const sessionRoot = path.join(CODEX_HOME, "sessions");
   if (!fs.existsSync(sessionRoot)) return false;
@@ -1690,6 +1699,63 @@ server.registerTool(
     return {
       content: [{ type: "text", text: `Archived ${thread_id}` }],
       structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  "app_delete_task",
+  {
+    title: "Delete Codex Thread",
+    description: "App-only tool to permanently delete a Codex session (active, archived, stalled, or ghost spawn entry).",
+    inputSchema: {
+      thread_id: z.string().min(1),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ thread_id }) => {
+    const trackedList = loadTrackedTasks();
+    const trackedEntry = trackedList.find((t) => t.thread_id === thread_id || t.local_id === thread_id);
+    const worker = activeChildren.get(thread_id) || (trackedEntry?.local_id ? activeChildren.get(trackedEntry.local_id) : undefined);
+    if (worker) {
+      worker.stopped = true;
+      clearTimeout(worker.stopTimer);
+      try { worker.child.kill("SIGTERM"); } catch {}
+      activeChildren.delete(worker.localId);
+      if (worker.threadId) activeChildren.delete(worker.threadId);
+      activeChildren.delete(thread_id);
+      gitChangesCache.delete(worker.cwd);
+    }
+    liveLogBuffers.delete(thread_id);
+    if (trackedEntry?.local_id) liveLogBuffers.delete(trackedEntry.local_id);
+
+    const activeMatch = listRolloutThreads({ limit: 0, includeAll: true }).find((t) => t.thread_id === thread_id);
+    const archivedMatch = activeMatch ? null : listRolloutThreads({ limit: 0, includeAll: true, archived: true }).find((t) => t.thread_id === thread_id);
+    const matchedRollout = activeMatch || archivedMatch;
+
+    let res = { status: "deleted", method: "tracked-only", thread_id };
+    if (matchedRollout || !thread_id.startsWith("spawn-")) {
+      if (matchedRollout || !trackedEntry) {
+        res = await runCtl(["delete", "--thread", thread_id, "--json"], 20000);
+      }
+    }
+
+    const remaining = loadTrackedTasks().filter((t) => t.thread_id !== thread_id && t.local_id !== thread_id);
+    if (remaining.length !== trackedList.length) saveTrackedTasks(remaining);
+
+    ensureSummaryCacheLoaded();
+    for (const [file, entry] of threadSummaryCache) {
+      if (entry.summary?.thread_id === thread_id || (matchedRollout && file === matchedRollout.rollout_path)) {
+        threadSummaryCache.delete(file);
+        threadTimelineCache.delete(file);
+        summaryCacheDirty = true;
+      }
+    }
+    scheduleSummaryCacheSave();
+
+    return {
+      content: [{ type: "text", text: `Deleted ${thread_id}` }],
+      structuredContent: { deleted: true, ...res, thread_id },
     };
   },
 );

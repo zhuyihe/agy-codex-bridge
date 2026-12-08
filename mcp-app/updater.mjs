@@ -358,9 +358,19 @@ function copyFilteredTree(srcDir, dstDir, skipTopNames = new Set()) {
     const src = path.join(srcDir, rel);
     const dst = path.join(dstDir, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(src, dst);
-    if (process.platform !== "win32") {
-      try { fs.chmodSync(dst, fs.statSync(src).mode & 0o777); } catch {}
+    const tmp = `${dst}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.copyFileSync(src, tmp);
+      if (process.platform !== "win32") {
+        try { fs.chmodSync(tmp, fs.statSync(src).mode & 0o777); } catch {}
+      }
+      fs.renameSync(tmp, dst);
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      fs.copyFileSync(src, dst);
+      if (process.platform !== "win32") {
+        try { fs.chmodSync(dst, fs.statSync(src).mode & 0o777); } catch {}
+      }
     }
   }
   return files;

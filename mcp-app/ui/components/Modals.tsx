@@ -8,7 +8,7 @@ import type { ActionResult, BoardController } from "../hooks/boardContract";
 import { ROLE_META, type ThemeOverride, type WorkerRole } from "../types";
 
 declare const __APP_VERSION__: string;
-const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.2";
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.3";
 
 export interface ConfirmState {
   title: string;
@@ -698,7 +698,7 @@ export function Modals({
           const u = board.updateStatus;
           if (!u || board.checkingUpdate) return t("正在检查最新版本...");
           if (u.restart_required) {
-            return t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: u.current_version });
+            return t("已升级至 v{version}，请在插件页关闭再重开本插件生效", { version: u.current_version });
           }
           if (u.has_update && u.latest_version) {
             return t("当前 v{current}，可升级至 v{latest}", { current: u.current_version, latest: u.latest_version });
@@ -936,7 +936,7 @@ export function Modals({
                   {board.checkingUpdate
                     ? t("正在检查最新版本...")
                     : board.updateStatus?.restart_required
-                      ? t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: board.updateStatus.current_version })
+                      ? t("已升级至 v{version}，请在插件页关闭再重开本插件生效", { version: board.updateStatus.current_version })
                       : board.updateStatus?.has_update && board.updateStatus.latest_version
                         ? t("发现新版本 v{version}", { version: board.updateStatus.latest_version })
                         : settingsCheckedUpdate && board.updateStatus && !board.updateStatus.error

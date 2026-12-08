@@ -138,6 +138,12 @@ try {
       const ctlIdx = args.findIndex((arg) => typeof arg === "string" && arg.endsWith("codex_ctl.py"));
       if (ctlIdx >= 0) {
         pythonCalls.push(args[ctlIdx + 1]);
+        if (args[ctlIdx + 1] === "delete") {
+          const tid = args[args.indexOf("--thread") + 1];
+          const targetFile = path.join(sessions, `rollout-${tid}.jsonl`);
+          if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile);
+          return { stdout: JSON.stringify({ status: "deleted", method: "codex-delete", thread_id: tid }) };
+        }
         if (args[ctlIdx + 1]?.startsWith("arena-")) {
           arenaCalls.push(Array.from(args.slice(ctlIdx + 1)));
           if (args[ctlIdx + 1] === "arena-prep") return { stdout: JSON.stringify(arenaFixture) };
@@ -179,6 +185,7 @@ try {
   const source = fs.readFileSync(sourcePath, "utf8").replace(/^import .*;\r?\n/gm, "")
     .replace("fileURLToPath(import.meta.url)", JSON.stringify(sourcePath)).replace("await server.connect(transport);", "");
   vm.runInContext(source, context, { filename: sourcePath });
+  assert.equal(vm.runInContext("summaryCacheLoaded", context), false, "startup must not read rollout-summary-cache.json synchronously before MCP connect");
   const list = () => handlers.get("app_list_tasks")({ limit: 150 });
   const openBoard = handlers.get("open_codex_board");
   const start = performance.now();
@@ -1293,7 +1300,28 @@ model_reasoning_effort = "ultra"
   assert.equal(narrowedPrefs.default_effort, "", "incompatible default_effort must auto-clear on model change");
   await handlers.get("app_set_prefs")({ default_model: "", default_effort: "", theme_override: "auto", default_sandbox: "workspace-write", default_worktree: false });
 
-  console.log(`Checks passed: cold ${coldMs.toFixed(2)} ms, warm ${warmMs.toFixed(2)} ms, 175 files; model/effort parity, catalog, Zod validation, queue/resume overrides, handoff, settings inheritance and existing server regressions verified.`);
+  // Deleting a stuck ghost spawn entry removes it from tasks.json without invoking codex_ctl.py.
+  const ghostId = "spawn-ghost-999";
+  vm.runInContext(`upsertTrackedTask({ local_id: ${JSON.stringify(ghostId)}, label: "fione", cwd: ${JSON.stringify(cwd)}, status: "spawning", role: "dev" })`, context);
+  const pyBeforeGhostDel = pythonCalls.length;
+  const ghostDelRes = (await handlers.get("app_delete_task")({ thread_id: ghostId })).structuredContent;
+  assert.equal(ghostDelRes.deleted, true);
+  assert.equal(ghostDelRes.method, "tracked-only");
+  assert.equal(pythonCalls.length, pyBeforeGhostDel, "ghost spawn deletion should not require Python delete");
+  assert.equal(vm.runInContext(`loadTrackedTasks().some((t) => t.local_id === ${JSON.stringify(ghostId)})`, context), false);
+
+  // Deleting a broken empty rollout removes file, cache entry, and tracked record.
+  const brokenId = "broken-empty-1";
+  const brokenFile = path.join(sessions, `rollout-${brokenId}.jsonl`);
+  fs.writeFileSync(brokenFile, JSON.stringify({ type: "session_meta", payload: { id: brokenId, cwd, originator: "codex_exec" } }) + "\n");
+  await list();
+  assert.equal(vm.runInContext(`threadSummaryCache.has(${JSON.stringify(brokenFile)})`, context), true);
+  const brokenDelRes = (await handlers.get("app_delete_task")({ thread_id: brokenId })).structuredContent;
+  assert.equal(brokenDelRes.deleted, true);
+  assert.equal(fs.existsSync(brokenFile), false);
+  assert.equal(vm.runInContext(`threadSummaryCache.has(${JSON.stringify(brokenFile)})`, context), false);
+
+  console.log(`Checks passed: cold ${coldMs.toFixed(2)} ms, warm ${warmMs.toFixed(2)} ms, 175 files; model/effort parity, catalog, Zod validation, queue/resume overrides, handoff, settings inheritance, session deletion and existing server regressions verified.`);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }

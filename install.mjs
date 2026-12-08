@@ -30,6 +30,31 @@ function resolvePythonCommand(windows) {
   return null;
 }
 
+function copyPluginFiles(srcDir, dstDir) {
+  const skip = new Set(['.git', '__pycache__', '.DS_Store', 'node_modules']);
+  const walk = (from, to) => {
+    fs.mkdirSync(to, { recursive: true });
+    for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+      if (skip.has(entry.name) || entry.name.endsWith('.pyc')) continue;
+      const src = path.join(from, entry.name);
+      const dst = path.join(to, entry.name);
+      if (entry.isDirectory()) {
+        walk(src, dst);
+      } else if (entry.isFile()) {
+        const tmp = `${dst}.${process.pid}.tmp`;
+        try {
+          fs.copyFileSync(src, tmp);
+          fs.renameSync(tmp, dst);
+        } catch {
+          try { fs.rmSync(tmp, { force: true }); } catch {}
+          fs.copyFileSync(src, dst);
+        }
+      }
+    }
+  };
+  walk(srcDir, dstDir);
+}
+
 function main() {
   const flags = new Set(process.argv.slice(2));
   for (const flag of flags) {
@@ -81,22 +106,60 @@ function main() {
     if (!uninstall) console.log('预演：运行 doctor --json / Dry run: run Python environment checks');
     return;
   }
-  if (existing) {
-    if (existing.isSymbolicLink()) fs.unlinkSync(target);
-    else fs.rmSync(target, { recursive: true });
-  }
   if (uninstall) {
+    if (existing) {
+      if (existing.isSymbolicLink()) fs.unlinkSync(target);
+      else fs.rmSync(target, { recursive: true });
+    }
     console.log('卸载完成 / Uninstalled');
     return;
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
   if (windows) {
-    fs.cpSync(root, target, {
-      recursive: true,
-      filter: (source) => !['.git', '__pycache__', '.DS_Store', 'node_modules'].includes(path.basename(source)) && !source.endsWith('.pyc'),
-    });
-    fs.writeFileSync(path.join(target, marker), JSON.stringify({ installer: 'agy-codex-bridge', source: root }) + '\n');
+    // Stage outside plugins/ on the same volume so Antigravity never observes a half-copied plugin directory.
+    const stamp = `${process.pid}-${Date.now()}`;
+    const staging = path.join(configDir, `.agy-codex-bridge-staging-${stamp}`);
+    const backup = path.join(configDir, `.agy-codex-bridge-old-${stamp}`);
+    try {
+      fs.cpSync(root, staging, {
+        recursive: true,
+        filter: (source) => !['.git', '__pycache__', '.DS_Store', 'node_modules'].includes(path.basename(source)) && !source.endsWith('.pyc'),
+      });
+      fs.writeFileSync(path.join(staging, marker), JSON.stringify({ installer: 'agy-codex-bridge', source: root }) + '\n');
+      if (!existing) {
+        fs.renameSync(staging, target);
+      } else if (existing.isSymbolicLink()) {
+        fs.unlinkSync(target);
+        fs.renameSync(staging, target);
+      } else {
+        let swapped = false;
+        try {
+          fs.renameSync(target, backup);
+          try {
+            fs.renameSync(staging, target);
+            swapped = true;
+          } catch (swapErr) {
+            try { fs.renameSync(backup, target); } catch {}
+            throw swapErr;
+          }
+        } catch (lockErr) {
+          // If a running MCP process holds target as its cwd on Windows, overlay files atomically in place.
+          if (!swapped && ['EPERM', 'EBUSY', 'EACCES'].includes(lockErr?.code)) {
+            copyPluginFiles(staging, target);
+          } else {
+            throw lockErr;
+          }
+        }
+      }
+    } finally {
+      try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(backup, { recursive: true, force: true }); } catch {}
+    }
   } else {
+    if (existing) {
+      if (existing.isSymbolicLink()) fs.unlinkSync(target);
+      else fs.rmSync(target, { recursive: true });
+    }
     fs.symlinkSync(root, target, 'dir');
   }
   console.log('安装完成 / Installed');

@@ -127,6 +127,7 @@ export interface BoardController {
   handoffThread: (tid: string) => Promise<ActionResult>;
   archiveThread: (tid: string) => Promise<void>;
   unarchiveThread: (tid: string) => Promise<void>;
+  deleteThread: (tid: string) => Promise<ActionResult>;
   setThreadRole: (tid: string, role: WorkerRole) => Promise<void>;
   cleanFolderHistory: (cwd: string) => Promise<ActionResult>;
   spawnTask: (input: SpawnTaskInput) => Promise<ActionResult>;

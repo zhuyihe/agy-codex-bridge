@@ -7,7 +7,7 @@ import { ROLE_META, type BoardPrefs, type TaskItem, type ThreadDetail, type Upda
 import type { ActionResult, BoardController, SpawnArenaInput, SpawnTaskInput } from "./boardContract";
 
 declare const __APP_VERSION__: string;
-const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.2";
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.3";
 
 const DEFAULT_BOARD_PREFS: BoardPrefs = {
   notifications_enabled: true,
@@ -593,6 +593,26 @@ export function useBoard(): BoardController {
     }
   }
 
+  async function deleteThread(tid: string): Promise<ActionResult> {
+    try {
+      await callTool("app_delete_task", { thread_id: tid });
+      drafts.current.delete(tid);
+      runtimeDrafts.current.delete(tid);
+      update({
+        tasks: state.current.tasks.filter((task) => task.thread_id !== tid && task.local_id !== tid),
+        archivedTasks: state.current.archivedTasks.filter((task) => task.thread_id !== tid && task.local_id !== tid),
+      });
+      if (state.current.selectedId === tid) selectThread(null);
+      notifyToast(t("已永久删除会话"));
+      await Promise.all([refreshList(true), state.current.filter === "archived" ? refreshArchived() : undefined]);
+      return { ok: true };
+    } catch (error) {
+      const msg = errorText(error);
+      notifyToast(t("删除失败: {error}", { error: msg }), true);
+      return { ok: false, error: msg };
+    }
+  }
+
   async function setThreadRole(tid: string, role: WorkerRole) {
     try {
       const res = await callTool<{ role_label?: string }>("app_set_role", { thread_id: tid, role });
@@ -977,7 +997,7 @@ export function useBoard(): BoardController {
         notifyToast(t("当前已是最新版本"));
         return { ok: true };
       }
-      notifyToast(t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: res?.to_version || target_version || "" }));
+      notifyToast(t("已升级至 v{version}，请在插件页关闭再重开本插件生效", { version: res?.to_version || target_version || "" }));
       return { ok: true };
     } catch (error) {
       const msg = errorText(error);
@@ -1093,7 +1113,7 @@ export function useBoard(): BoardController {
     setDraftModel,
     setDraftEffort: (effort: string) => setRuntimeDraft(state.current.draftModel, effort),
     refreshList, refreshArchived, refreshDetail, refreshArenas, loadDiff,
-    sendGuidance, stopThread, handoffThread, archiveThread, unarchiveThread, setThreadRole, cleanFolderHistory,
+    sendGuidance, stopThread, handoffThread, archiveThread, unarchiveThread, deleteThread, setThreadRole, cleanFolderHistory,
     spawnTask, spawnArena, resolveArena, judgeArena, askGeminiReview, askGuardIntervention, sendDiffReview,
     openFileInPane, openExternalLink, toggleNotifications, toggleLocale, savePrefs, runDoctor, checkUpdate, applyUpdate, copyText, notifyToast, getEffortsForModel,
   }), []);

@@ -305,6 +305,10 @@ html, body, #root, .app-root {
 }
 .sb-folder-cnt.running { color: var(--sem-run); font-weight: 600; }
 
+.sb-row-ctx { position: relative; }
+@media (hover: none) {
+  .sb-row-ctx > .lg-sidebar-menu-button { padding-inline-end: 30px; }
+}
 @media (hover: hover) and (pointer: fine) {
   .sb-group-clean {
     opacity: 0;
@@ -316,6 +320,16 @@ html, body, #root, .app-root {
   }
   .lg-sidebar-group:has(> .sb-group-clean):not(:hover, :focus-within) > .sb-group-label {
     padding-inline-end: 8px;
+  }
+  .sb-row-ctx:hover > .sb-row-more,
+  .sb-row-ctx:focus-within > .sb-row-more,
+  .sb-row-more[aria-expanded="true"] {
+    opacity: 1;
+  }
+  .sb-row-ctx:hover > .lg-sidebar-menu-button,
+  .sb-row-ctx:focus-within > .lg-sidebar-menu-button,
+  .sb-row-ctx:has(> .sb-row-more[aria-expanded="true"]) > .lg-sidebar-menu-button {
+    padding-inline-end: 30px;
   }
 }
 

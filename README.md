@@ -1,4 +1,4 @@
-# agy-codex-bridge (`v0.5.2`) — Antigravity × Codex 跨 Agent 协作与实时任务看板
+# agy-codex-bridge (`v0.5.3`) — Antigravity × Codex 跨 Agent 协作与实时任务看板
 
 <p align="left">
   <strong>让 Antigravity 里的 Gemini 与本地 Codex CLI / Codex Desktop 真正形成“思考调度 × 并行执行”的闭环协作。</strong><br/>
@@ -66,7 +66,7 @@ Antigravity 原生支持跨平台安装，macOS / Linux / Windows 共用同一�
 agy plugin install https://github.com/zhuyihe/agy-codex-bridge
 
 # 固定版本安装：下载对应 GitHub Release ZIP 解压后安装本地目录
-agy plugin install /path/to/agy-codex-bridge-v0.5.2
+agy plugin install /path/to/agy-codex-bridge-v0.5.3
 ```
 
 > **开发 / 本地软链安装器（可选）**：克隆仓库后也可运行 `node install.mjs`（macOS/Linux 创建软链，Windows 复制并自动排除 `node_modules`），卸载运行 `node install.mjs --uninstall`。

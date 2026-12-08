@@ -15,7 +15,7 @@ import { FilesDiffView } from "./FilesDiffView";
 import {
   AlertIcon, ArchiveIcon, CheckIcon, ChevronRightIcon, CodexIcon, CommandIcon, CopyIcon, FileIcon,
   HandoffIcon, PlusIcon, RestoreIcon, SendIcon, SparklesIcon, SplitIcon, StopIcon, TerminalIcon,
-  UserIcon,
+  TrashIcon, UserIcon,
 } from "./Icons";
 import { MarkdownView } from "./MarkdownView";
 
@@ -25,6 +25,7 @@ interface ThreadViewProps {
   onOpenNewArena: () => void;
   onOpenPalette: () => void;
   onRequestHandoff: (tid: string, title: string) => void;
+  onRequestDelete: (tid: string, title: string) => void;
 }
 
 const QUICK_PROMPTS = ["继续往下做", "补全单测并跑通", "只检查不改文件", "总结结论"] as const;
@@ -56,6 +57,7 @@ export function ThreadView({
   onOpenNewArena,
   onOpenPalette,
   onRequestHandoff,
+  onRequestDelete,
 }: ThreadViewProps) {
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
   const [dockHeight, setDockHeight] = useState(118);
@@ -360,6 +362,13 @@ export function ThreadView({
       label: `${t("复制 ID")} (${summary.thread_id.slice(0, 8)})`,
       icon: <FileIcon />,
       onSelect: () => void board.copyText(summary.thread_id),
+    },
+    "separator",
+    {
+      label: t("删除会话"),
+      icon: <TrashIcon />,
+      destructive: true,
+      onSelect: () => onRequestDelete(summary.thread_id, taskDisplayTitle(merged!)),
     },
   ];
 

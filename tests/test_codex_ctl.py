@@ -2451,6 +2451,59 @@ class TestGlobalLatestAndArchiveScope(unittest.TestCase):
             self.assertEqual(target_after["work_group_id"], target_before["work_group_id"])
             self.assertEqual(target_after["event_id"], target_before["event_id"])
 
+    def test_delete_uses_native_codex_delete_and_falls_back_for_orphan_rollouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = root / "sessions"
+            archived = root / "archived_sessions"
+            sessions.mkdir()
+            archived.mkdir()
+            r1 = sessions / "rollout-2026-12-08T10-00-00-del-native.jsonl"
+            write_jsonl(r1, [{"type": "session_meta", "payload": {"id": "del-native", "cwd": tmp, "originator": "codex_exec"}}])
+            r2 = sessions / "rollout-2026-12-08T10-00-01-del-orphan.jsonl"
+            write_jsonl(r2, [{"type": "session_meta", "payload": {"id": "del-orphan", "cwd": tmp, "originator": "codex_exec"}}])
+            r3 = archived / "rollout-2026-12-08T10-00-02-del-arch.jsonl"
+            write_jsonl(r3, [{"type": "session_meta", "payload": {"id": "del-arch", "cwd": tmp, "originator": "codex_exec"}}])
+
+            # 1. Native codex delete --force succeeds
+            ok_proc = mock.Mock(returncode=0, stdout="Deleted session del-native\n", stderr="")
+            args1 = codex_ctl.build_parser().parse_args(["--codex-home", tmp, "delete", "--thread", "del-native", "--json"])
+            buf1 = io.StringIO()
+            with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                 mock.patch.object(codex_ctl.subprocess, "run", return_value=ok_proc) as run_mock, redirect_stdout(buf1):
+                self.assertEqual(args1.func(args1), 0)
+            self.assertEqual(run_mock.call_args.args[0], ["/fake/codex", "delete", "--force", "del-native"])
+            self.assertEqual(json.loads(buf1.getvalue())["method"], "codex-delete")
+            self.assertFalse(r1.exists())
+
+            # 2. Orphan/broken rollout where native codex delete fails falls back to safe rollout unlink
+            fail_proc = mock.Mock(returncode=1, stdout="", stderr="session not found")
+            args2 = codex_ctl.build_parser().parse_args(["--codex-home", tmp, "delete", "--thread", "del-orphan", "--json"])
+            buf2 = io.StringIO()
+            with mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                 mock.patch.object(codex_ctl.subprocess, "run", return_value=fail_proc), redirect_stdout(buf2):
+                self.assertEqual(args2.func(args2), 0)
+            self.assertEqual(json.loads(buf2.getvalue())["method"], "rollout-unlink")
+            self.assertFalse(r2.exists())
+
+            # 3. Archived session also deletable
+            args3 = codex_ctl.build_parser().parse_args(["--codex-home", tmp, "delete", "--thread", "del-arch", "--json"])
+            buf3 = io.StringIO()
+            with mock.patch.object(codex_ctl, "find_codex_bin", return_value=None), redirect_stdout(buf3):
+                self.assertEqual(args3.func(args3), 0)
+            self.assertFalse(r3.exists())
+
+            # 4. Security: refuses to unlink files outside sessions/archived_sessions or symlinks
+            outside = root / "rollout-outside.jsonl"
+            outside.write_text("keep\n", encoding="utf-8")
+            self.assertFalse(codex_ctl._safe_unlink_rollout(str(outside), tmp))
+            self.assertTrue(outside.exists())
+            if os.name != "nt":
+                link = sessions / "rollout-link.jsonl"
+                link.symlink_to(outside)
+                self.assertFalse(codex_ctl._safe_unlink_rollout(str(link), tmp))
+                self.assertTrue(outside.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

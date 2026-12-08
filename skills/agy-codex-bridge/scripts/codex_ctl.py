@@ -2037,6 +2037,88 @@ def cmd_unarchive(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def _safe_unlink_rollout(rollout_path: Optional[str], codex_home: str) -> bool:
+    """Safely delete a verified rollout-*.jsonl file strictly inside sessions/ or archived_sessions/."""
+    if not rollout_path:
+        return False
+    p = Path(rollout_path)
+    if p.is_symlink() or not p.is_file():
+        return False
+    if not (p.name.startswith("rollout-") and p.name.endswith(".jsonl")):
+        return False
+    base = Path(os.path.realpath(os.path.expanduser(codex_home)))
+    real_target = Path(os.path.realpath(str(p)))
+    allowed = [base / "sessions", base / "archived_sessions"]
+    for root in allowed:
+        try:
+            real_target.relative_to(root)
+        except ValueError:
+            continue
+        p.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    codex_home = os.path.abspath(os.path.expanduser(args.codex_home))
+    info = None
+    try:
+        info = resolve_thread(args.thread, codex_home=codex_home, cwd=args.cwd, allow_global_fallback=not bool(args.cwd))
+    except FileNotFoundError:
+        archived = list_archived_threads(codex_home=codex_home, limit=0)
+        exact = [t for t in archived if t["thread_id"] == args.thread or t["thread_name"] == args.thread]
+        matches = exact or [t for t in archived if t["thread_id"].startswith(args.thread)]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous archived thread '{args.thread}' matched {len(matches)} threads")
+        if matches:
+            info = matches[0]
+    thread_id = info["thread_id"] if info else args.thread
+    rollout_path = info.get("rollout_path") if info else None
+
+    codex_bin = find_codex_bin()
+    cli_stderr = ""
+    cli_stdout = ""
+    cli_rc = None
+    if codex_bin:
+        proc = subprocess.run(
+            codex_command(codex_bin, ["delete", "--force", thread_id]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env={**os.environ, "CODEX_HOME": codex_home},
+        )
+        cli_rc = proc.returncode
+        cli_stdout = proc.stdout.strip()
+        cli_stderr = proc.stderr.strip()
+        if proc.returncode == 0:
+            # Clean up any leftover orphan file if native delete did not remove it.
+            if rollout_path and os.path.exists(rollout_path):
+                _safe_unlink_rollout(rollout_path, codex_home)
+            emit({"status": "deleted", "method": "codex-delete", "thread_id": thread_id, "stdout": cli_stdout}, args.json)
+            return 0
+
+    if _safe_unlink_rollout(rollout_path, codex_home):
+        emit({
+            "status": "deleted",
+            "method": "rollout-unlink",
+            "thread_id": thread_id,
+            "rollout_path": rollout_path,
+            "cli_stderr": cli_stderr,
+        }, args.json)
+        return 0
+
+    emit({
+        "status": "delete_failed",
+        "thread_id": thread_id,
+        "returncode": cli_rc if cli_rc is not None else 1,
+        "stdout": cli_stdout,
+        "stderr": cli_stderr or f"Session '{thread_id}' not found",
+    }, args.json)
+    return cli_rc if cli_rc else 1
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     info = resolve_thread(args.thread, codex_home=args.codex_home, cwd=args.cwd)
     if args.verify_cwd:
@@ -2551,6 +2633,12 @@ def build_parser() -> argparse.ArgumentParser:
     unarchive.add_argument("--thread", required=True, help="Thread UUID, unique archived prefix, or title")
     unarchive.add_argument("--json", action="store_true")
     unarchive.set_defaults(func=cmd_unarchive)
+
+    pdel = sub.add_parser("delete", help="Permanently delete a Codex session (native codex delete --force with orphan rollout fallback)")
+    pdel.add_argument("--thread", required=True, help="Thread UUID, unique prefix, or title")
+    pdel.add_argument("--cwd", help="Optional workspace hint")
+    pdel.add_argument("--json", action="store_true")
+    pdel.set_defaults(func=cmd_delete)
 
     pn = sub.add_parser("new", help="Start a new persistent Codex session headlessly via codex exec")
     pn.add_argument("--cwd", help="Working directory for the new Codex session (default: current dir)")
