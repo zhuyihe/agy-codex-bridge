@@ -1,6 +1,6 @@
 import type { Locale } from "../i18n";
 import type {
-  Arena, BoardMetrics, DetailTab, DoctorReport, FilterMode, ModelCatalog,
+  Arena, BoardMetrics, BoardPrefs, DetailTab, DoctorReport, FilterMode, ModelCatalog,
   ProjectGroup, TaskItem, ThreadDetail, UpdateStatus, ViewMode, WorkerRole,
 } from "../types";
 
@@ -49,6 +49,7 @@ export interface BoardController {
   metrics: BoardMetrics | null;
   modelCatalog: ModelCatalog;
   doctor: DoctorReport | null;
+  prefs: BoardPrefs;
   updateStatus: UpdateStatus | null;
   arenas: Arena[];
   arenaDetails: Record<string, ThreadDetail>;
@@ -90,6 +91,8 @@ export interface BoardController {
   arenaJudging: boolean;
   checkingUpdate: boolean;
   applyingUpdate: boolean;
+  savingPrefs: boolean;
+  doctorLoading: boolean;
   stopping: Record<string, boolean>;
   handingOff: Record<string, boolean>;
   restoring: Record<string, boolean>;
@@ -137,6 +140,8 @@ export interface BoardController {
   openExternalLink: (url: string) => Promise<void>;
   toggleNotifications: () => Promise<void>;
   toggleLocale: () => Promise<void>;
+  savePrefs: (patch: Partial<BoardPrefs>) => Promise<ActionResult>;
+  runDoctor: () => Promise<void>;
   checkUpdate: (force?: boolean, silent?: boolean) => Promise<UpdateStatus | null>;
   applyUpdate: () => Promise<ActionResult>;
   copyText: (text: string) => Promise<void>;

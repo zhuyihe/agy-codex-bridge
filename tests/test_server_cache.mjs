@@ -1237,7 +1237,63 @@ model_reasoning_effort = "ultra"
   }
   fs.unlinkSync(winDesktopFile);
 
-  console.log(`Checks passed: cold ${coldMs.toFixed(2)} ms, warm ${warmMs.toFixed(2)} ms, 175 files; model/effort parity, catalog, Zod validation, queue/resume overrides, handoff and existing server regressions verified.`);
+  // Settings persistence + default model/effort inheritance across new tasks (and non-clobbering on resume).
+  const initialPrefs = (await handlers.get("app_get_prefs")()).structuredContent;
+  assert.equal(initialPrefs.theme_override, "auto");
+  assert.equal(initialPrefs.default_model, "");
+  assert.equal(initialPrefs.default_effort, "");
+  assert.equal(initialPrefs.default_sandbox, "workspace-write");
+  assert.equal(initialPrefs.default_worktree, false);
+
+  const savedPrefs = (await handlers.get("app_set_prefs")({
+    default_model: "gpt-5.4",
+    default_effort: "xhigh",
+    theme_override: "dark",
+    default_sandbox: "read-only",
+    default_worktree: true,
+  })).structuredContent;
+  assert.equal(savedPrefs.default_model, "gpt-5.4");
+  assert.equal(savedPrefs.default_effort, "xhigh");
+  assert.equal(savedPrefs.theme_override, "dark");
+  assert.equal(savedPrefs.default_sandbox, "read-only");
+  assert.equal(savedPrefs.default_worktree, true);
+
+  const beforeDefaultSpawn = spawned.length;
+  await handlers.get("app_spawn_task")({ cwd, message: "inherit default model and effort" });
+  const inheritedSpawn = spawned[beforeDefaultSpawn];
+  assert.ok(inheritedSpawn.args.includes("-m") && inheritedSpawn.args[inheritedSpawn.args.indexOf("-m") + 1] === "gpt-5.4");
+  assert.ok(inheritedSpawn.args.includes('model_reasoning_effort="xhigh"'));
+
+  const beforeExplicitSpawn = spawned.length;
+  await handlers.get("app_spawn_task")({ cwd, message: "explicit overrides prefs", model: "gpt-5.3-codex", effort: "low" });
+  const explicitSpawn = spawned[beforeExplicitSpawn];
+  assert.equal(explicitSpawn.args[explicitSpawn.args.indexOf("-m") + 1], "gpt-5.3-codex");
+  assert.ok(explicitSpawn.args.includes('model_reasoning_effort="low"'));
+
+  // Resuming an existing idle headless thread must NOT inject prefs.default_model / prefs.default_effort when user didn't pass overrides.
+  const idleHeadlessFile = path.join(sessions, "rollout-idle-headless.jsonl");
+  fs.writeFileSync(idleHeadlessFile, JSON.stringify({ type: "session_meta", payload: { id: "idle-headless", cwd, originator: "codex_exec" } }) + "\n");
+  const beforeResumeSpawn = spawned.length;
+  await handlers.get("app_send_guidance")({ thread_id: "idle-headless", message: "follow up without override" });
+  const resumedSpawn = spawned[beforeResumeSpawn];
+  assert.ok(resumedSpawn && resumedSpawn.args.includes("resume"), "expected exec resume spawn");
+  assert.ok(!resumedSpawn.args.includes("-m"), "resume must not inject prefs.default_model");
+  assert.ok(!resumedSpawn.args.some((a) => String(a).startsWith("model_reasoning_effort=")), "resume must not inject prefs.default_effort");
+  fs.unlinkSync(idleHeadlessFile);
+
+  // Switching default_model to a model that does not support xhigh auto-clears default_effort.
+  fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({
+    models: [
+      { slug: "gpt-5.4", supported_reasoning_levels: ["low", "medium", "high", "xhigh"] },
+      { slug: "gpt-mini-only-low", supported_reasoning_levels: ["low", "medium"] },
+    ],
+  }));
+  const narrowedPrefs = (await handlers.get("app_set_prefs")({ default_model: "gpt-mini-only-low" })).structuredContent;
+  assert.equal(narrowedPrefs.default_model, "gpt-mini-only-low");
+  assert.equal(narrowedPrefs.default_effort, "", "incompatible default_effort must auto-clear on model change");
+  await handlers.get("app_set_prefs")({ default_model: "", default_effort: "", theme_override: "auto", default_sandbox: "workspace-write", default_worktree: false });
+
+  console.log(`Checks passed: cold ${coldMs.toFixed(2)} ms, warm ${warmMs.toFixed(2)} ms, 175 files; model/effort parity, catalog, Zod validation, queue/resume overrides, handoff, settings inheritance and existing server regressions verified.`);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }

@@ -11,11 +11,11 @@ import { t } from "../i18n";
 import type { BoardController } from "../hooks/boardContract";
 import { ROLE_META, type FilterMode, type TaskItem, type ViewMode } from "../types";
 import {
-  BellIcon, BellOffIcon, CommandIcon, GlobeIcon, PlusIcon, RefreshIcon, RestoreIcon, TrashIcon,
+  CommandIcon, PlusIcon, RefreshIcon, RestoreIcon, SettingsIcon, TrashIcon,
 } from "./Icons";
 
 declare const __APP_VERSION__: string;
-const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.1";
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.2";
 const DEFAULT_VISIBLE_PER_FOLDER = 5;
 
 interface SessionSidebarProps {
@@ -23,6 +23,7 @@ interface SessionSidebarProps {
   sidebarWidth: number;
   onOpenNewTask: () => void;
   onOpenPalette: () => void;
+  onOpenSettings: () => void;
   onOpenUpdate: () => void;
   onRequestCleanFolder: (cwd: string, historyCount: number) => void;
   onStartResize: (e: React.PointerEvent<HTMLDivElement>) => void;
@@ -35,6 +36,7 @@ export function SessionSidebar({
   sidebarWidth,
   onOpenNewTask,
   onOpenPalette,
+  onOpenSettings,
   onOpenUpdate,
   onRequestCleanFolder,
   onStartResize,
@@ -404,26 +406,18 @@ export function SessionSidebar({
           <div className="sb-foot-right">
             <Button
               size="sm"
-              icon={board.notificationsEnabled ? <BellIcon /> : <BellOffIcon />}
-              aria-label={t(board.notificationsEnabled ? "桌面通知已开启" : "桌面通知已静音")}
-              onClick={() => void board.toggleNotifications()}
-            />
-            <Button
-              size="sm"
-              icon={<GlobeIcon />}
-              aria-label={t("切换语言")}
-              onClick={() => void board.toggleLocale()}
-            >
-              {board.locale === "en" ? "EN" : "中"}
-            </Button>
-            <Button
-              size="sm"
               icon={<RefreshIcon />}
               aria-label={t("刷新")}
               onClick={() => {
                 void board.refreshList(true);
                 if (board.filter === "archived") void board.refreshArchived();
               }}
+            />
+            <Button
+              size="sm"
+              icon={<SettingsIcon />}
+              aria-label={t("设置")}
+              onClick={onOpenSettings}
             />
           </div>
         </div>

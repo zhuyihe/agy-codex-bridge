@@ -368,15 +368,18 @@ export function ThreadView({
   const modelItems = board.draftModel.trim() && !baseModelItems.some((m) => m.value === board.draftModel)
     ? [...baseModelItems, { value: board.draftModel, label: board.draftModel }]
     : baseModelItems;
-  const fallbackModel = merged?.model || board.modelCatalog.default_model;
+  const fallbackModel = merged?.model || board.prefs.default_model || board.modelCatalog.default_model;
+  const composerAllowedEfforts = board.getEffortsForModel(board.draftModel.trim(), fallbackModel);
+  const effectiveComposerDefaultEffort = (board.prefs.default_effort && composerAllowedEfforts.includes(board.prefs.default_effort) ? board.prefs.default_effort : "")
+    || board.modelCatalog.default_effort;
   const effortItems = [
     {
       value: "",
-      label: board.modelCatalog.default_effort
-        ? t("默认 ({value})", { value: board.modelCatalog.default_effort })
+      label: effectiveComposerDefaultEffort
+        ? t("默认 ({value})", { value: effectiveComposerDefaultEffort })
         : t("思考强度：默认"),
     },
-    ...board.getEffortsForModel(board.draftModel.trim(), fallbackModel).map((e) => ({ value: e, label: e })),
+    ...composerAllowedEfforts.map((e) => ({ value: e, label: e })),
   ];
 
   const handleDraftModelChange = (next: string) => {

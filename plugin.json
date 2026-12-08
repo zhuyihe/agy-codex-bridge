@@ -2,7 +2,7 @@
   "name": "agy-codex-bridge",
   "displayName": "agy-codex-bridge",
   "description": "Cross-platform Gemini × Codex collaboration & Apple Liquid Glass live task board: parallel split-ownership coding, read-only review gates, Dual-Worktree Arena, Shadow Guard, clean-context handoff, and persistent incremental caching.",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "author": "Yihe Zhu",
   "homepage": "https://github.com/zhuyihe/agy-codex-bridge",
   "repository": "https://github.com/zhuyihe/agy-codex-bridge",

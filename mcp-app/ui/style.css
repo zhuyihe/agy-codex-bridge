@@ -951,6 +951,39 @@ html, body, #root, .app-root {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* Settings Modal */
+.settings-stack { display: flex; flex-direction: column; gap: 16px; }
+.settings-sec { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.settings-sec:first-child { padding-top: 0; border-top: none; }
+.settings-sec-title { font-size: 11.5px; font-weight: 600; color: var(--ink-secondary); letter-spacing: 0.02em; }
+.settings-hint { font-size: 11px; line-height: 1.45; color: var(--ink-muted); margin-top: -4px; }
+.settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.settings-row-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.settings-row-copy strong { font-size: 12.5px; font-weight: 500; color: var(--ink-primary); }
+.settings-row-copy span { font-size: 11px; color: var(--ink-muted); line-height: 1.35; }
+.settings-seg-wrap { flex: none; container-type: inline-size; }
+.settings-seg-2 { width: 176px; }
+.settings-seg-3 { width: 196px; }
+.settings-seg-wrap > .lg-segmented { display: flex; width: 100%; --lg-tab-width: calc(100cqi / var(--lg-tabs, 2)); }
+.settings-seg-3 > .lg-segmented { --lg-tabs: 3; }
+.settings-inline-actions { flex: none; display: flex; align-items: center; gap: 6px; }
+.settings-doctor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--prompt-bg);
+}
+.settings-doc-item { display: flex; align-items: flex-start; gap: 7px; font-size: 11.5px; }
+.settings-doc-mark { flex: none; font-weight: 700; color: var(--sem-run); }
+.settings-doc-item.fail .settings-doc-mark { color: var(--sem-err); }
+.settings-doc-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.settings-doc-copy strong { font-weight: 600; color: var(--ink-primary); }
+.settings-doc-copy span { color: var(--ink-secondary); overflow-wrap: anywhere; }
+.settings-doc-copy em { font-style: normal; color: var(--sem-err); }
 .glass-textarea {
   width: 100%;
   padding: 8px 10px;

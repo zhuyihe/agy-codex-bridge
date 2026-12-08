@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Button, Checkbox, Combobox, Dialog, Input, Modal, SearchField, Select,
+  Button, Checkbox, Combobox, Dialog, Input, Modal, SearchField, SegmentedControl, Select, Switch,
 } from "glisse";
 import { runtimeSummary, shortDirName, taskDisplayTitle } from "../helpers";
-import { t } from "../i18n";
+import { t, type LocaleOverride } from "../i18n";
 import type { ActionResult, BoardController } from "../hooks/boardContract";
-import { ROLE_META, type WorkerRole } from "../types";
+import { ROLE_META, type ThemeOverride, type WorkerRole } from "../types";
+
+declare const __APP_VERSION__: string;
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.2";
 
 export interface ConfirmState {
   title: string;
@@ -25,6 +28,8 @@ interface ModalsProps {
   onPaletteOpenChange: (open: boolean) => void;
   updateOpen: boolean;
   onUpdateOpenChange: (open: boolean) => void;
+  settingsOpen: boolean;
+  onSettingsOpenChange: (open: boolean) => void;
   confirm: ConfirmState | null;
   onCloseConfirm: () => void;
 }
@@ -39,6 +44,8 @@ export function Modals({
   onPaletteOpenChange,
   updateOpen,
   onUpdateOpenChange,
+  settingsOpen,
+  onSettingsOpenChange,
   confirm,
   onCloseConfirm,
 }: ModalsProps) {
@@ -67,16 +74,20 @@ export function Modals({
     [board.modelCatalog.models],
   );
 
+  const effectiveDefaultModel = board.prefs.default_model || board.modelCatalog.default_model;
+
   const effortItemsFor = (slug: string) => {
-    const list = board.getEffortsForModel(slug);
-    const defLabel = board.modelCatalog.default_effort
-      ? t("默认 ({value})", { value: board.modelCatalog.default_effort })
+    const list = board.getEffortsForModel(slug, effectiveDefaultModel);
+    const prefEff = board.prefs.default_effort && list.includes(board.prefs.default_effort) ? board.prefs.default_effort : "";
+    const effectiveEff = prefEff || board.modelCatalog.default_effort;
+    const defLabel = effectiveEff
+      ? t("默认 ({value})", { value: effectiveEff })
       : t("思考强度：默认");
     return [{ value: "", label: defLabel }, ...list.map((e) => ({ value: e, label: e }))];
   };
 
   const defaultSandboxForRole = (r: WorkerRole): "workspace-write" | "read-only" =>
-    r === "research" || r === "review" ? "read-only" : "workspace-write";
+    r === "research" || r === "review" ? "read-only" : board.prefs.default_sandbox;
 
   const modelItemsFor = (current: string) => {
     if (current.trim() && !modelItems.some((m) => m.value === current)) {
@@ -107,10 +118,16 @@ export function Modals({
   latestSpawnDraftRef.current = spawnDraftSig;
 
   // Separate error/session reset from defaultCwd init so 2.5s polling never clears form errors
+  const prevSpawnOpenRef = useRef(false);
   useEffect(() => {
     spawnSessionRef.current += 1;
-    if (spawnOpen) setSpawnError("");
-  }, [spawnOpen]);
+    if (spawnOpen && !prevSpawnOpenRef.current) {
+      setSpawnError("");
+      setSpawnSandbox(defaultSandboxForRole(spawnRole));
+      setSpawnWorktree(board.prefs.default_worktree);
+    }
+    prevSpawnOpenRef.current = spawnOpen;
+  }, [spawnOpen, spawnRole, board.prefs.default_sandbox, board.prefs.default_worktree]);
 
   useEffect(() => {
     if (spawnOpen && !spawnCwd) {
@@ -119,7 +136,7 @@ export function Modals({
   }, [spawnOpen, board.defaultCwd, dirOptions, spawnCwd]);
 
   const effectiveSpawnModel = spawnModel.trim();
-  const spawnEffortItems = useMemo(() => effortItemsFor(effectiveSpawnModel), [effectiveSpawnModel, board.modelCatalog, board.locale]);
+  const spawnEffortItems = useMemo(() => effortItemsFor(effectiveSpawnModel), [effectiveSpawnModel, board.modelCatalog, board.prefs.default_model, board.prefs.default_effort, board.locale]);
 
   const updateSpawnModel = (next: string) => {
     setSpawnModel(next);
@@ -264,6 +281,7 @@ export function Modals({
       { id: "arena-new", label: t("新建擂台"), meta: "", search: "arena new 擂台", group: "actions" as const, run: () => onArenaOpenChange(true) },
       { id: "arena", label: t("同题擂台"), meta: "", search: "arena compare 擂台", group: "actions" as const, run: () => board.setViewMode("arena") },
       { id: "refresh", label: t("刷新"), meta: "", search: "refresh reload 刷新", group: "actions" as const, run: () => void board.refreshList(true) },
+      { id: "settings", label: t("设置"), meta: effectiveDefaultModel || "", search: "settings prefs config model effort theme 设置 偏好 模型 思考强度 主题", group: "actions" as const, run: () => onSettingsOpenChange(true) },
       { id: "locale", label: t("切换语言"), meta: board.locale === "en" ? "EN → 中文" : "中文 → EN", search: "language locale 语言 en zh", group: "actions" as const, run: () => void board.toggleLocale() },
       { id: "notify", label: t(board.notificationsEnabled ? "静音通知" : "开启通知"), meta: "", search: "notify mute 通知 静音", group: "actions" as const, run: () => void board.toggleNotifications() },
       {
@@ -308,6 +326,30 @@ export function Modals({
   useEffect(() => {
     if (updateOpen) setUpdateError("");
   }, [updateOpen]);
+
+  // --- Settings Modal Draft (for Combobox manual typing) ---
+  const [settingsModelDraft, setSettingsModelDraft] = useState(board.prefs.default_model);
+  const [settingsCheckedUpdate, setSettingsCheckedUpdate] = useState(false);
+  const [settingsUpdateError, setSettingsUpdateError] = useState("");
+  useEffect(() => {
+    setSettingsModelDraft(board.prefs.default_model);
+  }, [board.prefs.default_model, settingsOpen]);
+  useEffect(() => {
+    if (settingsOpen) {
+      setSettingsCheckedUpdate(false);
+      setSettingsUpdateError("");
+    }
+  }, [settingsOpen]);
+
+  const settingsEffortItems = useMemo(() => {
+    const list = board.getEffortsForModel(settingsModelDraft.trim(), board.modelCatalog.default_model);
+    const codexDef = board.modelCatalog.default_effort && list.includes(board.modelCatalog.default_effort)
+      ? board.modelCatalog.default_effort : "";
+    const defLabel = codexDef
+      ? t("跟随 Codex 默认 ({value})", { value: codexDef })
+      : t("跟随 Codex 默认");
+    return [{ value: "", label: defLabel }, ...list.map((e) => ({ value: e, label: e }))];
+  }, [settingsModelDraft, board.modelCatalog, board.locale]);
 
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState("");
@@ -394,7 +436,7 @@ export function Modals({
                   const trimmed = spawnModel.trim();
                   if (trimmed !== spawnModel) updateSpawnModel(trimmed);
                 }}
-                placeholder={board.modelCatalog.default_model ? t("默认 ({value})", { value: board.modelCatalog.default_model }) : t("默认模型")}
+                placeholder={effectiveDefaultModel ? t("默认 ({value})", { value: effectiveDefaultModel }) : t("默认模型")}
               />
             </label>
             <label className="form-field">
@@ -520,7 +562,7 @@ export function Modals({
                   const trimmed = modelA.trim();
                   if (trimmed !== modelA) updateModelA(trimmed);
                 }}
-                placeholder={board.modelCatalog.default_model || t("默认模型")}
+                placeholder={effectiveDefaultModel || t("默认模型")}
               />
               <Select aria-label={`${t("A 路")} ${t("思考强度")}`} items={effortItemsFor(effModelA)} value={effortA} onValueChange={setEffortA} />
               <Input aria-label={`${t("A 路")} ${t("思路备注（可选）")}`} placeholder={t("思路备注（可选）")} value={noteA} onValueChange={setNoteA} />
@@ -539,7 +581,7 @@ export function Modals({
                   const trimmed = modelB.trim();
                   if (trimmed !== modelB) updateModelB(trimmed);
                 }}
-                placeholder={board.modelCatalog.default_model || t("默认模型")}
+                placeholder={effectiveDefaultModel || t("默认模型")}
               />
               <Select aria-label={`${t("B 路")} ${t("思考强度")}`} items={effortItemsFor(effModelB)} value={effortB} onValueChange={setEffortB} />
               <Input aria-label={`${t("B 路")} ${t("思路备注（可选）")}`} placeholder={t("思路备注（可选）")} value={noteB} onValueChange={setNoteB} />
@@ -748,6 +790,235 @@ export function Modals({
           );
         })()}
       </Dialog>
+
+      {/* Settings Modal */}
+      <Modal
+        open={settingsOpen}
+        onOpenChange={(open) => { if (!open && !board.applyingUpdate) onSettingsOpenChange(false); }}
+        size="sm"
+        title={t("设置")}
+        footer={<Modal.Close variant="filled" disabled={board.applyingUpdate}>{t("完成")}</Modal.Close>}
+      >
+        <div className="settings-stack">
+          <section className="settings-sec">
+            <div className="settings-sec-title">{t("模型与执行")}</div>
+            <div className="modal-grid">
+              <label className="form-field">
+                <span>{t("默认模型")}</span>
+                <Combobox
+                  aria-label={t("默认模型")}
+                  items={modelItemsFor(settingsModelDraft)}
+                  value={settingsModelDraft || null}
+                  onValueChange={(v) => {
+                    const next = (v ?? "").trim();
+                    setSettingsModelDraft(next);
+                    if (next !== board.prefs.default_model) void board.savePrefs({ default_model: next });
+                  }}
+                  inputValue={settingsModelDraft}
+                  onInputValueChange={setSettingsModelDraft}
+                  onBlur={() => {
+                    const trimmed = settingsModelDraft.trim();
+                    if (trimmed !== settingsModelDraft) setSettingsModelDraft(trimmed);
+                    if (trimmed !== board.prefs.default_model) void board.savePrefs({ default_model: trimmed });
+                  }}
+                  placeholder={board.modelCatalog.default_model
+                    ? t("跟随 Codex 默认 ({value})", { value: board.modelCatalog.default_model })
+                    : t("跟随 Codex 默认")}
+                />
+              </label>
+              <label className="form-field">
+                <span>{t("默认思考强度")}</span>
+                <Select
+                  aria-label={t("默认思考强度")}
+                  items={settingsEffortItems}
+                  value={board.prefs.default_effort}
+                  onValueChange={(v) => void board.savePrefs({ default_effort: v })}
+                />
+              </label>
+            </div>
+            <div className="settings-hint">
+              {t("留空将跟随 Codex 全局配置；同时适用于面板新建任务、擂台及聊天派发（不修改 ~/.codex/config.toml）。")}
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("默认沙盒权限")}</strong>
+                <span>{t("新建开发/测试/运维任务时的初始权限")}</span>
+              </div>
+              <div className="settings-seg-wrap settings-seg-2">
+                <SegmentedControl
+                  size="sm"
+                  aria-label={t("默认沙盒权限")}
+                  value={board.prefs.default_sandbox}
+                  onValueChange={(v) => void board.savePrefs({ default_sandbox: v as "workspace-write" | "read-only" })}
+                  items={[
+                    { value: "workspace-write", label: t("可写工作区") },
+                    { value: "read-only", label: t("仅只读") },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("新建任务默认 Worktree 隔离")}</strong>
+                <span>{t("开启后新建任务自动勾选独立 Git Worktree")}</span>
+              </div>
+              <Switch
+                aria-label={t("新建任务默认 Worktree 隔离")}
+                checked={board.prefs.default_worktree}
+                onCheckedChange={(checked) => void board.savePrefs({ default_worktree: checked })}
+              />
+            </div>
+          </section>
+
+          <section className="settings-sec">
+            <div className="settings-sec-title">{t("界面与通知")}</div>
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("界面语言")}</strong>
+              </div>
+              <div className="settings-seg-wrap settings-seg-3">
+                <SegmentedControl
+                  size="sm"
+                  aria-label={t("界面语言")}
+                  value={board.prefs.locale_override}
+                  onValueChange={(v) => void board.savePrefs({ locale_override: v as LocaleOverride })}
+                  items={[
+                    { value: "auto", label: t("跟随宿主") },
+                    { value: "zh-CN", label: "中文" },
+                    { value: "en", label: "EN" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("外观主题")}</strong>
+              </div>
+              <div className="settings-seg-wrap settings-seg-3">
+                <SegmentedControl
+                  size="sm"
+                  aria-label={t("外观主题")}
+                  value={board.prefs.theme_override}
+                  onValueChange={(v) => void board.savePrefs({ theme_override: v as ThemeOverride })}
+                  items={[
+                    { value: "auto", label: t("跟随宿主") },
+                    { value: "light", label: t("浅色") },
+                    { value: "dark", label: t("深色") },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("桌面通知")}</strong>
+                <span>{t("任务完成或 Shadow Guard 预警时发送系统通知")}</span>
+              </div>
+              <Switch
+                aria-label={t("桌面通知")}
+                checked={board.prefs.notifications_enabled}
+                onCheckedChange={(checked) => void board.savePrefs({ notifications_enabled: checked })}
+              />
+            </div>
+          </section>
+
+          <section className="settings-sec">
+            <div className="settings-sec-title">{t("版本与环境")}</div>
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong className="num">
+                  agy-codex-bridge v{board.updateStatus?.current_version || UI_VERSION}
+                </strong>
+                <span>
+                  {board.checkingUpdate
+                    ? t("正在检查最新版本...")
+                    : board.updateStatus?.restart_required
+                      ? t("已升级至 v{version}，重开面板或重启 Antigravity 生效", { version: board.updateStatus.current_version })
+                      : board.updateStatus?.has_update && board.updateStatus.latest_version
+                        ? t("发现新版本 v{version}", { version: board.updateStatus.latest_version })
+                        : settingsCheckedUpdate && board.updateStatus && !board.updateStatus.error
+                          ? t("当前已是最新版本 v{version}", { version: board.updateStatus.current_version })
+                          : t("后台每 6 小时静默检测 GitHub 新版本")}
+                </span>
+              </div>
+              <div className="settings-inline-actions">
+                {board.updateStatus?.has_update && !board.updateStatus.restart_required ? (
+                  board.updateStatus.can_auto_update ? (
+                    <Button
+                      size="sm"
+                      variant="filled"
+                      loading={board.applyingUpdate}
+                      onClick={async () => {
+                        setSettingsUpdateError("");
+                        const res = await board.applyUpdate();
+                        if (!res.ok && res.error) setSettingsUpdateError(res.error);
+                      }}
+                    >
+                      {t("立即升级")}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="filled"
+                      onClick={() => { if (board.updateStatus?.release_url) void board.openExternalLink(board.updateStatus.release_url); }}
+                    >
+                      {t("查看发布页")}
+                    </Button>
+                  )
+                ) : (
+                  <Button
+                    size="sm"
+                    loading={board.checkingUpdate}
+                    onClick={async () => {
+                      setSettingsUpdateError("");
+                      setSettingsCheckedUpdate(true);
+                      const st = await board.checkUpdate(true, true);
+                      if (st?.error) setSettingsUpdateError(st.error);
+                    }}
+                  >
+                    {t("检查更新")}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {board.updateStatus?.has_update && !board.updateStatus.restart_required && board.updateStatus.release_notes && (
+              <pre className="update-notes">{board.updateStatus.release_notes}</pre>
+            )}
+            {settingsUpdateError && (
+              <div className="modal-error" role="alert">{settingsUpdateError}</div>
+            )}
+
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("环境自检")}</strong>
+                <span>{t("检查 Python、Codex CLI 与 Git 运行环境")}</span>
+              </div>
+              <Button size="sm" loading={board.doctorLoading} onClick={() => void board.runDoctor()}>
+                {t("运行自检")}
+              </Button>
+            </div>
+
+            {board.doctor && (
+              <div className="settings-doctor-list">
+                {board.doctor.checks.map((c) => (
+                  <div key={c.name} className={`settings-doc-item${c.ok ? "" : " fail"}`}>
+                    <span className="settings-doc-mark">{c.ok ? "✓" : "✗"}</span>
+                    <div className="settings-doc-copy">
+                      <strong>{c.name}</strong>
+                      <span>{c.detail}</span>
+                      {!c.ok && c.fix_hint && <em>{c.fix_hint}</em>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </Modal>
     </>
   );
 }

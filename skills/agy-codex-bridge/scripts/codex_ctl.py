@@ -1103,6 +1103,82 @@ def _run_exec_command(
         return True, None, stdout_text, stderr_text, proc.pid
 
 
+def load_board_prefs() -> Dict[str, Any]:
+    """Read shared agy-codex-bridge board preferences (default_model / default_effort) when available."""
+    env_dir = os.environ.get("CODEX_BOARD_DATA_DIR")
+    if env_dir is not None:
+        candidates = [Path(env_dir).expanduser() / "prefs.json"] if env_dir.strip() else []
+    else:
+        home = Path.home()
+        candidates = [
+            home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex-bridge" / "prefs.json",
+            home / ".gemini" / "antigravity-cli" / "plugin_data" / "agy-codex-bridge" / "prefs.json",
+            home / ".gemini" / "config" / "plugin-data" / "agy-codex-bridge" / "prefs.json",
+        ]
+    chosen: Optional[Path] = None
+    newest_mtime = -1.0
+    for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_mtime > newest_mtime:
+            newest_mtime = st.st_mtime
+            chosen = path
+    if not chosen:
+        return {}
+    try:
+        data = json.loads(chosen.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    raw_model = data.get("default_model")
+    if isinstance(raw_model, str):
+        cleaned = raw_model.replace("\r", "").replace("\n", "").replace("\0", "").strip()[:120]
+        if cleaned:
+            out["default_model"] = cleaned
+    raw_effort = data.get("default_effort")
+    if isinstance(raw_effort, str):
+        norm = raw_effort.strip().lower()
+        if norm in VALID_EFFORTS:
+            out["default_effort"] = norm
+    return out
+
+
+def _is_effort_supported(effort: str, model_slug: Optional[str], codex_home: Optional[str]) -> bool:
+    if effort not in VALID_EFFORTS:
+        return False
+    if not model_slug:
+        return True
+    base = Path(codex_home).expanduser() if codex_home else Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+    cache_path = base / "models_cache.json"
+    try:
+        parsed = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    items = parsed.get("models") if isinstance(parsed, dict) else parsed
+    if not isinstance(items, list):
+        return True
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug") or item.get("id") or item.get("model")
+        if not isinstance(slug, str) or slug.strip() != model_slug:
+            continue
+        levels = item.get("supported_reasoning_levels") or item.get("supported_efforts")
+        if not isinstance(levels, list) or not levels:
+            return True
+        allowed = set()
+        for lvl in levels:
+            val = lvl if isinstance(lvl, str) else (lvl.get("effort") or lvl.get("level") if isinstance(lvl, dict) else None)
+            if isinstance(val, str) and val.strip().lower() in VALID_EFFORTS:
+                allowed.add(val.strip().lower())
+        return not allowed or effort in allowed
+    return True
+
+
 def cmd_new(args: argparse.Namespace) -> int:
     """Start a brand-new persistent Codex session via `codex exec --json` and return its thread_id + reply."""
     codex_bin = find_codex_bin()
@@ -1123,10 +1199,17 @@ def cmd_new(args: argparse.Namespace) -> int:
 
     target_cwd = os.path.abspath(args.cwd or os.getcwd())
     cmd = codex_command(codex_bin, ["exec", "--json", "--skip-git-repo-check", "-C", target_cwd, "-s", args.sandbox])
-    if args.model:
-        cmd.extend(["-m", args.model])
-    if getattr(args, "effort", None):
-        cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
+    board_prefs = load_board_prefs()
+    effective_model = args.model or board_prefs.get("default_model") or None
+    effective_effort = getattr(args, "effort", None)
+    if not effective_effort and board_prefs.get("default_effort"):
+        cand_effort = board_prefs["default_effort"]
+        if _is_effort_supported(cand_effort, effective_model, getattr(args, "codex_home", None)):
+            effective_effort = cand_effort
+    if effective_model:
+        cmd.extend(["-m", effective_model])
+    if effective_effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{effective_effort}"'])
     if args.worktree:
         cmd.append("--worktree")
     cmd.append("-")

@@ -37250,6 +37250,16 @@ var TASKS_FILE = path2.join(DATA_DIR, "tasks.json");
 var ARENAS_FILE = path2.join(DATA_DIR, "arenas.json");
 var PREFS_FILE = path2.join(DATA_DIR, "prefs.json");
 var SUMMARY_CACHE_FILE = path2.join(DATA_DIR, "rollout-summary-cache.json");
+var VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+var DEFAULT_PREFS = {
+  notifications_enabled: true,
+  locale_override: "auto",
+  theme_override: "auto",
+  default_model: "",
+  default_effort: "",
+  default_sandbox: "workspace-write",
+  default_worktree: false
+};
 var prefs = loadPrefs();
 var notifiedEvents = /* @__PURE__ */ new Set();
 var activeChildren = /* @__PURE__ */ new Map();
@@ -37267,12 +37277,24 @@ var CONTEXT_MARKER = Buffer.from('"turn_context"');
 var anchorReadBuffer = Buffer.allocUnsafe(1024 * 1024 + CONTEXT_MARKER.length - 1);
 var summaryCacheDirty = false;
 var summaryCacheTimer;
-var VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 var sessionNamesCache = { mtimeMs: -1, size: -1, names: /* @__PURE__ */ new Map() };
 var modelCatalogCache = { key: "", data: { default_model: "", default_effort: "", models: [] } };
 function normalizeEffort(value) {
   const effort = typeof value === "string" ? value.trim().toLowerCase() : void 0;
   return VALID_EFFORTS.includes(effort) ? effort : void 0;
+}
+function normalizeDefaultModel(value) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(/[\r\n\0]/g, "").trim();
+  return cleaned.length <= 120 ? cleaned : cleaned.slice(0, 120);
+}
+function isEffortAllowedForModel(effort, modelSlug) {
+  if (!VALID_EFFORTS.includes(effort)) return false;
+  const catalog = readModelCatalog();
+  const target = (modelSlug || catalog.default_model || "").trim();
+  if (!target) return true;
+  const entry = catalog.models.find((m) => m.slug === target);
+  return entry ? entry.efforts.includes(effort) : true;
 }
 function inheritedEffort(model, previousModel, previousEffort) {
   return model == null || model === previousModel ? normalizeEffort(previousEffort) : void 0;
@@ -37430,11 +37452,16 @@ function loadPrefs() {
   try {
     const data = JSON.parse(fs2.readFileSync(PREFS_FILE, "utf8"));
     return {
-      notifications_enabled: typeof data.notifications_enabled === "boolean" ? data.notifications_enabled : true,
-      locale_override: ["auto", "zh-CN", "en"].includes(data.locale_override) ? data.locale_override : "auto"
+      notifications_enabled: typeof data.notifications_enabled === "boolean" ? data.notifications_enabled : DEFAULT_PREFS.notifications_enabled,
+      locale_override: ["auto", "zh-CN", "en"].includes(data.locale_override) ? data.locale_override : DEFAULT_PREFS.locale_override,
+      theme_override: ["auto", "light", "dark"].includes(data.theme_override) ? data.theme_override : DEFAULT_PREFS.theme_override,
+      default_model: normalizeDefaultModel(data.default_model),
+      default_effort: normalizeEffort(data.default_effort) ?? "",
+      default_sandbox: ["workspace-write", "read-only"].includes(data.default_sandbox) ? data.default_sandbox : DEFAULT_PREFS.default_sandbox,
+      default_worktree: typeof data.default_worktree === "boolean" ? data.default_worktree : DEFAULT_PREFS.default_worktree
     };
   } catch {
-    return { notifications_enabled: true, locale_override: "auto" };
+    return { ...DEFAULT_PREFS };
   }
 }
 function parseJsonLines(text) {
@@ -38641,18 +38668,39 @@ server.registerTool(
   "app_set_prefs",
   {
     title: "Set Board Preferences",
-    description: "App-only tool to persist desktop notification and language preferences.",
-    inputSchema: { notifications_enabled: external_exports.boolean().optional(), locale_override: external_exports.enum(["auto", "zh-CN", "en"]).optional() },
+    description: "App-only tool to persist board settings including default model, effort, sandbox, worktree, language, theme, and notifications.",
+    inputSchema: {
+      notifications_enabled: external_exports.boolean().optional(),
+      locale_override: external_exports.enum(["auto", "zh-CN", "en"]).optional(),
+      theme_override: external_exports.enum(["auto", "light", "dark"]).optional(),
+      default_model: external_exports.string().max(120).optional(),
+      default_effort: external_exports.union([external_exports.literal(""), external_exports.enum(VALID_EFFORTS)]).optional(),
+      default_sandbox: external_exports.enum(["workspace-write", "read-only"]).optional(),
+      default_worktree: external_exports.boolean().optional()
+    },
     _meta: { ui: { visibility: ["app"] } }
   },
-  async ({ notifications_enabled, locale_override }) => {
-    const next = { notifications_enabled: notifications_enabled ?? prefs.notifications_enabled, locale_override: locale_override ?? prefs.locale_override };
+  async ({ notifications_enabled, locale_override, theme_override, default_model, default_effort, default_sandbox, default_worktree }) => {
+    const nextModel = default_model !== void 0 ? normalizeDefaultModel(default_model) : prefs.default_model;
+    let nextEffort = default_effort !== void 0 ? default_effort === "" ? "" : normalizeEffort(default_effort) ?? "" : prefs.default_effort;
+    if (default_model !== void 0 && default_effort === void 0 && nextEffort && !isEffortAllowedForModel(nextEffort, nextModel)) {
+      nextEffort = "";
+    }
+    const next = {
+      notifications_enabled: notifications_enabled ?? prefs.notifications_enabled,
+      locale_override: locale_override ?? prefs.locale_override,
+      theme_override: theme_override ?? prefs.theme_override,
+      default_model: nextModel,
+      default_effort: nextEffort,
+      default_sandbox: default_sandbox ?? prefs.default_sandbox,
+      default_worktree: default_worktree ?? prefs.default_worktree
+    };
     fs2.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = `${PREFS_FILE}.${process.pid}.tmp`;
-    fs2.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
+    fs2.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 384 });
     fs2.renameSync(tmp, PREFS_FILE);
     prefs = next;
-    return { content: [{ type: "text", text: "\u5DF2\u4FDD\u5B58\u770B\u677F\u504F\u597D" }], structuredContent: { ...prefs } };
+    return { content: [{ type: "text", text: "\u5DF2\u4FDD\u5B58\u770B\u677F\u8BBE\u7F6E" }], structuredContent: { ...prefs } };
   }
 );
 server.registerTool(
@@ -39117,6 +39165,9 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
   if (!fs2.existsSync(resolvedCwd)) {
     throw new Error(`Directory does not exist: ${resolvedCwd}`);
   }
+  const effectiveModel = (typeof model === "string" ? model.trim() : "") || (!resume_thread_id ? prefs.default_model : "") || void 0;
+  const fallbackEffort = !resume_thread_id && prefs.default_effort && isEffortAllowedForModel(prefs.default_effort, effectiveModel) ? prefs.default_effort : void 0;
+  const effectiveEffort = effort || fallbackEffort;
   const effectiveSandbox = sandbox || WORKER_ROLES[role]?.defaultSandbox || "workspace-write";
   const localId = `spawn-${Date.now()}-${++workerSequence}`;
   const taskLabel = (label || message.slice(0, 32)).trim();
@@ -39129,7 +39180,7 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
     cwd: resolvedCwd,
     status: "spawning",
     prompt_preview: message.slice(0, 140),
-    ...!resume_thread_id ? { model, effort } : {},
+    ...!resume_thread_id ? { model: effectiveModel, effort: effectiveEffort } : {},
     sandbox: effectiveSandbox,
     ...allowed_files !== void 0 || allowedFiles.length ? { allowed_files: allowedFiles } : {},
     ...arena_id ? { arena_id, arena_side } : {},
@@ -39144,8 +39195,8 @@ ${allowedFiles.map((file2) => `- ${file2}`).join("\n")}
 ${message}`;
   const cmdArgs = resume_thread_id ? ["exec", "resume", "-c", `sandbox_mode="${effectiveSandbox}"`, "--json", "--skip-git-repo-check"] : ["exec", "--json", "--skip-git-repo-check", "-C", resolvedCwd, "-s", effectiveSandbox];
   if (worktree) cmdArgs.push("--worktree");
-  if (model) cmdArgs.push("-m", model);
-  if (effort) cmdArgs.push("-c", `model_reasoning_effort="${effort}"`);
+  if (effectiveModel) cmdArgs.push("-m", effectiveModel);
+  if (effectiveEffort) cmdArgs.push("-c", `model_reasoning_effort="${effectiveEffort}"`);
   if (resume_thread_id) cmdArgs.push(resume_thread_id);
   cmdArgs.push("-");
   let command = codexBin;

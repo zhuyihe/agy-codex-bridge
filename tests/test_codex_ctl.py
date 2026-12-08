@@ -201,7 +201,8 @@ class TestCodexBridge(unittest.TestCase):
                     argv += ["--model", model, "--effort", "XHigh"]
                 args = codex_ctl.build_parser().parse_args(argv)
                 proc = mock.Mock(returncode=0, stdout='{"type":"thread.started","thread_id":"new-thread"}\n', stderr="")
-                with self.subTest(model=model), mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                with self.subTest(model=model), mock.patch.dict(os.environ, {"CODEX_BOARD_DATA_DIR": ""}), \
+                     mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
                      mock.patch.object(codex_ctl.subprocess, "run", return_value=proc) as run, redirect_stdout(io.StringIO()):
                     self.assertEqual(args.func(args), 0)
                     command = run.call_args.args[0]
@@ -214,6 +215,45 @@ class TestCodexBridge(unittest.TestCase):
                     else:
                         self.assertNotIn("-m", command)
                         self.assertNotIn("-c", command)
+
+    def test_new_inherits_board_prefs_default_model_and_effort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "board-data"
+            data_dir.mkdir()
+            (data_dir / "prefs.json").write_text(json.dumps({
+                "default_model": "gpt-5.4",
+                "default_effort": "xhigh",
+            }), encoding="utf-8")
+            codex_home = Path(tmp) / "codex"
+            codex_home.mkdir()
+            (codex_home / "models_cache.json").write_text(json.dumps({
+                "models": [
+                    {"slug": "gpt-5.4", "supported_reasoning_levels": ["low", "medium", "high", "xhigh"]},
+                    {"slug": "gpt-mini", "supported_reasoning_levels": ["low", "medium"]},
+                ]
+            }), encoding="utf-8")
+            proc = mock.Mock(returncode=0, stdout='{"type":"thread.started","thread_id":"pref-thread"}\n', stderr="")
+            with mock.patch.dict(os.environ, {"CODEX_BOARD_DATA_DIR": str(data_dir)}), \
+                 mock.patch.object(codex_ctl, "find_codex_bin", return_value="/fake/codex"), \
+                 mock.patch.object(codex_ctl.subprocess, "run", return_value=proc) as run, redirect_stdout(io.StringIO()):
+                # 1. Inherits both default_model and default_effort when omitted
+                args = codex_ctl.build_parser().parse_args(["--codex-home", str(codex_home), "new", "--cwd", tmp, "--message", "use defaults", "--json"])
+                self.assertEqual(args.func(args), 0)
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("-m"):cmd.index("-m") + 4], ["-m", "gpt-5.4", "-c", 'model_reasoning_effort="xhigh"'])
+
+                # 2. Explicit model with unsupported default_effort drops the incompatible default_effort
+                args2 = codex_ctl.build_parser().parse_args(["--codex-home", str(codex_home), "new", "--cwd", tmp, "--model", "gpt-mini", "--message", "override model", "--json"])
+                self.assertEqual(args2.func(args2), 0)
+                cmd2 = run.call_args.args[0]
+                self.assertEqual(cmd2[cmd2.index("-m"):cmd2.index("-m") + 2], ["-m", "gpt-mini"])
+                self.assertNotIn("-c", cmd2)
+
+                # 3. Explicit model & effort override prefs
+                args3 = codex_ctl.build_parser().parse_args(["--codex-home", str(codex_home), "new", "--cwd", tmp, "--model", "gpt-mini", "--effort", "medium", "--message", "override both", "--json"])
+                self.assertEqual(args3.func(args3), 0)
+                cmd3 = run.call_args.args[0]
+                self.assertEqual(cmd3[cmd3.index("-m"):cmd3.index("-m") + 4], ["-m", "gpt-mini", "-c", 'model_reasoning_effort="medium"'])
 
     def test_new_streams_full_long_prompt_in_default_and_timeout_modes(self):
         with tempfile.TemporaryDirectory() as tmp:

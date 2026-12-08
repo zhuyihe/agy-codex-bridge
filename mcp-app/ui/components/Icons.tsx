@@ -41,3 +41,4 @@ export const GlobeIcon = (p: IconProps) => <Icon {...p}><circle cx="8" cy="8" r=
 export const UserIcon = (p: IconProps) => <Icon {...p}><circle cx="8" cy="5.5" r="2.3" /><path d="M3.5 13c.7-2.2 2.4-3.3 4.5-3.3s3.8 1.1 4.5 3.3" /></Icon>;
 export const CodexIcon = (p: IconProps) => <Icon {...p}><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="3" /><path d="M5.2 6.2 7 8 5.2 9.8M8.3 9.8h2.5" /></Icon>;
 export const CopyIcon = (p: IconProps) => <Icon {...p}><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.4" /><path d="M10.5 5.5V4.2A1.2 1.2 0 0 0 9.3 3H4.2A1.2 1.2 0 0 0 3 4.2v5.1a1.2 1.2 0 0 0 1.2 1.2h1.3" /></Icon>;
+export const SettingsIcon = (p: IconProps) => <Icon {...p}><circle cx="8" cy="8" r="2.2" /><path d="M8 2.2v1.5M8 12.3v1.5M2.2 8h1.5M12.3 8h1.5M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9 11 5M5 11l-1.1 1.1" /></Icon>;

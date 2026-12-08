@@ -2,6 +2,17 @@ export type WorkerRole = "dev" | "research" | "review" | "test" | "ops";
 export type FilterMode = "all" | "running" | "archived";
 export type ViewMode = "tasks" | "arena";
 export type DetailTab = "chat" | "files";
+export type ThemeOverride = "auto" | "light" | "dark";
+
+export interface BoardPrefs {
+  notifications_enabled: boolean;
+  locale_override: "auto" | "zh-CN" | "en";
+  theme_override: ThemeOverride;
+  default_model: string;
+  default_effort: string;
+  default_sandbox: "workspace-write" | "read-only";
+  default_worktree: boolean;
+}
 
 export const ROLE_META: Record<WorkerRole, { label: string }> = {
   dev: { label: "开发" },

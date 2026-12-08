@@ -3,14 +3,24 @@ import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from
 import { z } from "zod";
 import { formatDuration, originKind, runtimeSummary, statusLabel, taskDisplayTitle } from "../helpers";
 import { getLocale, setLocale, t, type LocaleOverride } from "../i18n";
-import { ROLE_META, type TaskItem, type ThreadDetail, type UpdateStatus, type WorkerRole } from "../types";
+import { ROLE_META, type BoardPrefs, type TaskItem, type ThreadDetail, type UpdateStatus, type WorkerRole } from "../types";
 import type { ActionResult, BoardController, SpawnArenaInput, SpawnTaskInput } from "./boardContract";
 
 declare const __APP_VERSION__: string;
-const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.1";
+const UI_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.2";
+
+const DEFAULT_BOARD_PREFS: BoardPrefs = {
+  notifications_enabled: true,
+  locale_override: "auto",
+  theme_override: "auto",
+  default_model: "",
+  default_effort: "",
+  default_sandbox: "workspace-write",
+  default_worktree: false,
+};
 
 type BoardData = Pick<BoardController, "tasks" | "projects" | "metrics" | "modelCatalog" | "doctor">;
-type Prefs = { notifications_enabled?: boolean; locale_override?: LocaleOverride };
+type Prefs = Partial<BoardPrefs>;
 type BoardPayload = Omit<Partial<BoardData>, "modelCatalog"> & {
   boot_loading?: boolean;
   model_catalog?: BoardData["modelCatalog"];
@@ -31,6 +41,7 @@ const initialState = {
   metrics: null as BoardController["metrics"],
   modelCatalog: { default_model: "", default_effort: "", models: [] } as BoardController["modelCatalog"],
   doctor: null as BoardController["doctor"],
+  prefs: { ...DEFAULT_BOARD_PREFS } as BoardPrefs,
   updateStatus: null as BoardController["updateStatus"],
   arenas: [] as BoardController["arenas"],
   arenaDetails: {} as BoardController["arenaDetails"],
@@ -66,6 +77,8 @@ const initialState = {
   arenaJudging: false,
   checkingUpdate: false,
   applyingUpdate: false,
+  savingPrefs: false,
+  doctorLoading: false,
   stopping: {} as BoardController["stopping"],
   handingOff: {} as BoardController["handingOff"],
   restoring: {} as BoardController["restoring"],
@@ -101,7 +114,14 @@ export function useBoard(): BoardController {
   const listRefresh = useRef({ running: false, forcePending: false });
   const arenaRefresh = useRef({ running: false, seq: 0 });
   const arenaDetailSeq = useRef(0);
-  const prefs = useRef({ override: "auto" as LocaleOverride, hostLocale: "", saving: false, loaded: false });
+  const prefs = useRef({
+    override: "auto" as LocaleOverride,
+    hostLocale: "",
+    themeOverride: "auto" as BoardPrefs["theme_override"],
+    hostTheme: (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light") as "light" | "dark",
+    saving: false,
+    loaded: false,
+  });
   const toastTimer = useRef<number | undefined>(undefined);
   const toastId = useRef(0);
 
@@ -144,7 +164,10 @@ export function useBoard(): BoardController {
     return detail?.thread_id === tid ? { ...summary, ...detail } : summary;
   }
 
-  function getEffortsForModel(modelSlug: string, fallbackModel = state.current.modelCatalog.default_model): string[] {
+  function getEffortsForModel(
+    modelSlug: string,
+    fallbackModel = state.current.prefs.default_model || state.current.modelCatalog.default_model,
+  ): string[] {
     const slug = modelSlug.trim() || fallbackModel;
     const model = state.current.modelCatalog.models.find((item) => item.slug === slug);
     return model?.efforts.length ? model.efforts : ["low", "medium", "high", "xhigh"];
@@ -167,8 +190,8 @@ export function useBoard(): BoardController {
   }
 
   function setDraftModel(model: string) {
-    const { selectedId, draftEffort, modelCatalog } = state.current;
-    const fallback = (selectedId && taskFor(selectedId)?.model) || modelCatalog.default_model;
+    const { selectedId, draftEffort, modelCatalog, prefs: curPrefs } = state.current;
+    const fallback = (selectedId && taskFor(selectedId)?.model) || curPrefs.default_model || modelCatalog.default_model;
     const efforts = getEffortsForModel(model, fallback);
     setRuntimeDraft(model, efforts.includes(draftEffort) ? draftEffort : "");
   }
@@ -201,14 +224,32 @@ export function useBoard(): BoardController {
     if (state.current.locale !== locale) update({ locale });
   }
 
+  function syncTheme() {
+    const effective = prefs.current.themeOverride === "auto" ? prefs.current.hostTheme : prefs.current.themeOverride;
+    applyDocumentTheme(effective);
+  }
+
   function applyPrefsPayload(payload?: Prefs) {
     if (!payload || prefs.current.saving) return;
     prefs.current.loaded = true;
-    if (typeof payload.notifications_enabled === "boolean") update({ notificationsEnabled: payload.notifications_enabled });
-    if (payload.locale_override === "auto" || payload.locale_override === "en" || payload.locale_override === "zh-CN") {
-      prefs.current.override = payload.locale_override;
-      syncLocale();
-    }
+    const cur = state.current.prefs;
+    const next: BoardPrefs = {
+      notifications_enabled: typeof payload.notifications_enabled === "boolean" ? payload.notifications_enabled : cur.notifications_enabled,
+      locale_override: payload.locale_override === "auto" || payload.locale_override === "en" || payload.locale_override === "zh-CN"
+        ? payload.locale_override : cur.locale_override,
+      theme_override: payload.theme_override === "auto" || payload.theme_override === "light" || payload.theme_override === "dark"
+        ? payload.theme_override : cur.theme_override,
+      default_model: typeof payload.default_model === "string" ? payload.default_model : cur.default_model,
+      default_effort: typeof payload.default_effort === "string" ? payload.default_effort : cur.default_effort,
+      default_sandbox: payload.default_sandbox === "workspace-write" || payload.default_sandbox === "read-only"
+        ? payload.default_sandbox : cur.default_sandbox,
+      default_worktree: typeof payload.default_worktree === "boolean" ? payload.default_worktree : cur.default_worktree,
+    };
+    prefs.current.override = next.locale_override;
+    prefs.current.themeOverride = next.theme_override;
+    update({ prefs: next, notificationsEnabled: next.notifications_enabled });
+    syncLocale();
+    syncTheme();
   }
 
   function applyBoardPayload(payload: BoardPayload, force = true) {
@@ -230,7 +271,7 @@ export function useBoard(): BoardController {
       doctorReq.current.running = false;
       doctorReq.current.done = true;
       patch.doctor = payload.doctor;
-    } else if ((payload.tasks?.length ?? 0) > 0 && !payload.error) {
+    } else if ((payload.tasks?.length ?? 0) > 0 && !payload.error && !doctorReq.current.manual) {
       doctorReq.current.seq += 1;
       doctorReq.current.running = false;
       doctorReq.current.done = false;
@@ -292,23 +333,34 @@ export function useBoard(): BoardController {
     }
   }
 
-  const doctorReq = useRef({ seq: 0, running: false, done: false });
+  const doctorReq = useRef({ seq: 0, running: false, done: false, manual: false });
 
-  async function maybeFetchDoctor(force = false) {
+  async function maybeFetchDoctor(force = false, manual = false) {
     if (doctorReq.current.running || (!force && doctorReq.current.done)) return;
     const seq = ++doctorReq.current.seq;
     doctorReq.current.running = true;
+    if (manual) {
+      doctorReq.current.manual = true;
+      update({ doctorLoading: true });
+    }
     try {
       const report = await callTool<BoardController["doctor"]>("app_doctor");
       if (appRef.current && seq === doctorReq.current.seq && report) {
         doctorReq.current.done = true;
         update({ doctor: report });
       }
-    } catch {
-      // Doctor check is advisory; never block or break the board view.
+    } catch (error) {
+      if (manual) notifyToast(t("环境自检失败：{error}", { error: errorText(error) }), true);
     } finally {
-      if (seq === doctorReq.current.seq) doctorReq.current.running = false;
+      if (seq === doctorReq.current.seq) {
+        doctorReq.current.running = false;
+        if (manual) update({ doctorLoading: false });
+      }
     }
+  }
+
+  async function runDoctor() {
+    await maybeFetchDoctor(true, true);
   }
 
   async function refreshList(force = false) {
@@ -838,38 +890,50 @@ export function useBoard(): BoardController {
     }
   }
 
-  async function toggleNotifications() {
-    if (prefs.current.saving) return;
+  async function savePrefs(patch: Partial<BoardPrefs>): Promise<ActionResult> {
+    if (prefs.current.saving) return { ok: false };
     prefs.current.saving = true;
-    const previous = state.current.notificationsEnabled;
-    update({ notificationsEnabled: !previous });
+    const previous = state.current.prefs;
+    const optimistic: BoardPrefs = { ...previous, ...patch };
+    if (patch.default_model !== undefined && patch.default_effort === undefined && optimistic.default_effort) {
+      const allowed = getEffortsForModel(optimistic.default_model, state.current.modelCatalog.default_model);
+      if (!allowed.includes(optimistic.default_effort)) optimistic.default_effort = "";
+    }
+    prefs.current.override = optimistic.locale_override;
+    prefs.current.themeOverride = optimistic.theme_override;
+    update({ prefs: optimistic, notificationsEnabled: optimistic.notifications_enabled, savingPrefs: true });
+    syncLocale();
+    syncTheme();
     try {
-      await callTool("app_set_prefs", { notifications_enabled: !previous });
-      notifyToast(t(previous ? "桌面通知已静音" : "已开启桌面通知"));
+      const saved = await callTool<Prefs>("app_set_prefs", patch);
+      prefs.current.saving = false;
+      if (saved) applyPrefsPayload(saved);
+      return { ok: true };
     } catch (error) {
-      update({ notificationsEnabled: previous });
-      notifyToast(t("保存通知偏好失败: {error}", { error: errorText(error) }), true);
+      prefs.current.saving = false;
+      prefs.current.override = previous.locale_override;
+      prefs.current.themeOverride = previous.theme_override;
+      update({ prefs: previous, notificationsEnabled: previous.notifications_enabled });
+      syncLocale();
+      syncTheme();
+      const msg = errorText(error);
+      notifyToast(t("保存设置失败：{error}", { error: msg }), true);
+      return { ok: false, error: msg };
     } finally {
       prefs.current.saving = false;
+      update({ savingPrefs: false });
     }
   }
 
+  async function toggleNotifications() {
+    const previous = state.current.notificationsEnabled;
+    const res = await savePrefs({ notifications_enabled: !previous });
+    if (res.ok) notifyToast(t(previous ? "桌面通知已静音" : "已开启桌面通知"));
+  }
+
   async function toggleLocale() {
-    if (prefs.current.saving) return;
-    prefs.current.saving = true;
-    const previous = prefs.current.override;
     const next = state.current.locale === "en" ? "zh-CN" : "en";
-    prefs.current.override = next;
-    syncLocale();
-    try {
-      await callTool("app_set_prefs", { locale_override: next });
-    } catch (error) {
-      prefs.current.override = previous;
-      syncLocale();
-      notifyToast(t("语言保存失败: {error}", { error: errorText(error) }), true);
-    } finally {
-      prefs.current.saving = false;
-    }
+    await savePrefs({ locale_override: next });
   }
 
   async function checkUpdate(force = false, silent = false): Promise<UpdateStatus | null> {
@@ -943,7 +1007,10 @@ export function useBoard(): BoardController {
 
     const applyHostCtx = (ctx: ReturnType<App["getHostContext"]>) => {
       if (!ctx) return;
-      if (ctx.theme) applyDocumentTheme(ctx.theme);
+      if (ctx.theme === "light" || ctx.theme === "dark") {
+        prefs.current.hostTheme = ctx.theme;
+        syncTheme();
+      }
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
       if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
       if (typeof ctx.locale === "string") {
@@ -1028,7 +1095,7 @@ export function useBoard(): BoardController {
     refreshList, refreshArchived, refreshDetail, refreshArenas, loadDiff,
     sendGuidance, stopThread, handoffThread, archiveThread, unarchiveThread, setThreadRole, cleanFolderHistory,
     spawnTask, spawnArena, resolveArena, judgeArena, askGeminiReview, askGuardIntervention, sendDiffReview,
-    openFileInPane, openExternalLink, toggleNotifications, toggleLocale, checkUpdate, applyUpdate, copyText, notifyToast, getEffortsForModel,
+    openFileInPane, openExternalLink, toggleNotifications, toggleLocale, savePrefs, runDoctor, checkUpdate, applyUpdate, copyText, notifyToast, getEffortsForModel,
   }), []);
 
   return { ...snapshot, ...actions };
