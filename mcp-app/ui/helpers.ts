@@ -106,7 +106,8 @@ export function renderDiffHtml(diff: string): string {
 type GroupedItem =
   | { type: "message"; ev: TimelineEvent }
   | { type: "work"; key: string; steps: TimelineEvent[]; duration_ms?: number }
-  | { type: "aborted"; ev: TimelineEvent };
+  | { type: "aborted"; ev: TimelineEvent }
+  | { type: "compacted"; ev: TimelineEvent };
 
 export function groupTimelineEvents(events: TimelineEvent[]): GroupedItem[] {
   const out: GroupedItem[] = [];
@@ -151,6 +152,9 @@ export function groupTimelineEvents(events: TimelineEvent[]): GroupedItem[] {
     } else if (ev.kind === "aborted") {
       flush();
       out.push({ type: "aborted", ev });
+    } else if (ev.kind === "compacted") {
+      flush();
+      out.push({ type: "compacted", ev });
     }
   }
   flush();

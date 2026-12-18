@@ -7,6 +7,14 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { arenaDiscard, arenaMerge, arenaPrep } from "../core/arena.mjs";
+import { runNativeDoctor } from "../core/doctor.mjs";
+import { AppServerEngine } from "../core/engines/app-server-engine.mjs";
+import { chooseExecutionEngine } from "../core/engines/router.mjs";
+import { readWorkspaceDiff } from "../core/git.mjs";
+import { expandHome, normalizeDisplayPath, normalizePathForCompare, resolveCodexCommand } from "../core/paths.mjs";
+import { atomicWriteFileSync, createRollingLogger, sanitizeMetaForCache } from "../core/store.mjs";
+import { readThreadTimelineNative } from "../core/timeline.mjs";
 import { applyUpdate, checkForUpdate, readPluginManifest } from "./updater.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -30,11 +38,12 @@ function parseDataDir() {
 }
 
 const DATA_DIR = parseDataDir();
+const logger = createRollingLogger(DATA_DIR);
 const TASKS_FILE = path.join(DATA_DIR, "tasks.json");
 const ARENAS_FILE = path.join(DATA_DIR, "arenas.json");
 const PREFS_FILE = path.join(DATA_DIR, "prefs.json");
 const SUMMARY_CACHE_FILE = path.join(DATA_DIR, "rollout-summary-cache.json");
-const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const DEFAULT_PREFS = {
   notifications_enabled: true,
   locale_override: "auto",
@@ -43,13 +52,21 @@ const DEFAULT_PREFS = {
   default_effort: "",
   default_sandbox: "workspace-write",
   default_worktree: false,
+  sidebar_width: 324,
+  engine_mode: "auto",
+  approval_mode: "guardian",
 };
 let prefs = loadPrefs();
 const notifiedEvents = new Set();
 const activeChildren = new Map();
 const liveLogBuffers = new Map();
 let workerSequence = 0;
-const CODEX_HOME = path.resolve((process.env.CODEX_HOME || path.join(os.homedir(), ".codex")).replace(/^~(?=$|[\\/])/, os.homedir()));
+const CODEX_HOME = path.resolve(expandHome(process.env.CODEX_HOME || path.join(os.homedir(), ".codex")));
+const appServerEngine = new AppServerEngine({
+  codexHome: CODEX_HOME,
+  clientVersion: RUNNING_VERSION,
+  logger,
+});
 const threadSummaryCache = new Map();
 let summaryCacheLoaded = false;
 let hasSavedSummaries = false;
@@ -219,6 +236,7 @@ function readModelCatalog() {
         if (typeof candidate !== "string") continue;
         const slug = candidate.trim();
         if (!slug || seen.has(slug)) continue;
+        if (item?.visibility === "hide") continue;
         seen.add(slug);
         const rawLevels = Array.isArray(item.supported_reasoning_levels) ? item.supported_reasoning_levels
           : Array.isArray(item.supported_efforts) ? item.supported_efforts : [];
@@ -226,12 +244,19 @@ function readModelCatalog() {
           .map((lvl) => typeof lvl === "string" ? lvl : lvl?.effort ?? lvl?.level)
           .map(normalizeEffort)
           .filter(Boolean)));
-        models.push({ slug, efforts: efforts.length ? efforts : ["low", "medium", "high", "xhigh"] });
+        models.push({
+          slug,
+          display_name: typeof item.display_name === "string" && item.display_name.trim() ? item.display_name.trim() : slug,
+          priority: typeof item.priority === "number" ? item.priority : 999,
+          default_effort: normalizeEffort(item.default_reasoning_level) || "",
+          efforts: efforts.length ? efforts : ["low", "medium", "high", "xhigh"],
+        });
       }
+      models.sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
     } catch {}
   }
   if (defaultModel && !seen.has(defaultModel)) {
-    models.unshift({ slug: defaultModel, efforts: ["low", "medium", "high", "xhigh"] });
+    models.unshift({ slug: defaultModel, display_name: defaultModel, priority: 0, default_effort: "", efforts: ["low", "medium", "high", "xhigh"] });
   }
   const data = { default_model: defaultModel, default_effort: defaultEffort, models };
   modelCatalogCache = { key, data };
@@ -252,6 +277,9 @@ function loadPrefs() {
       default_effort: normalizeEffort(data.default_effort) ?? "",
       default_sandbox: ["workspace-write", "read-only"].includes(data.default_sandbox) ? data.default_sandbox : DEFAULT_PREFS.default_sandbox,
       default_worktree: typeof data.default_worktree === "boolean" ? data.default_worktree : DEFAULT_PREFS.default_worktree,
+      sidebar_width: typeof data.sidebar_width === "number" && Number.isFinite(data.sidebar_width) && data.sidebar_width >= 260 && data.sidebar_width <= 480 ? Math.round(data.sidebar_width) : DEFAULT_PREFS.sidebar_width,
+      engine_mode: ["auto", "app-server", "cli"].includes(data.engine_mode) ? data.engine_mode : DEFAULT_PREFS.engine_mode,
+      approval_mode: ["guardian", "interactive"].includes(data.approval_mode) ? data.approval_mode : DEFAULT_PREFS.approval_mode,
     };
   } catch { return { ...DEFAULT_PREFS }; }
 }
@@ -456,7 +484,7 @@ function isFailedToolOutput(raw, exitCode) {
 }
 
 function newShadowGuard(meta = {}) {
-  return { meta, failures: 0, files: new Set(), pending: Buffer.alloc(0), calls: new Map(), lastCommand: "", lastFailure: "" };
+  return { meta: sanitizeMetaForCache(meta), failures: 0, files: new Set(), pending: Buffer.alloc(0), calls: new Map(), lastCommand: "", lastFailure: "" };
 }
 
 function updateShadowGuard(state, event) {
@@ -515,12 +543,15 @@ function normalizeSandboxMode(policy) {
 
 function readTurnContext(event) {
   if (event.type !== "turn_context") return;
-  const { model, effort, sandbox_policy } = event.payload || {};
-  if (typeof model === "string" && model.trim()) {
+  const { model, effort, sandbox_policy, cwd } = event.payload || {};
+  const hasModel = typeof model === "string" && model.trim();
+  const hasCwd = typeof cwd === "string" && cwd.trim();
+  if (hasModel || hasCwd || sandbox_policy) {
     return {
-      model: model.trim(),
+      model: hasModel ? model.trim() : null,
       effort: typeof effort === "string" ? effort.trim() || null : null,
       sandbox_mode: normalizeSandboxMode(sandbox_policy),
+      cwd: hasCwd ? cwd.trim() : null,
     };
   }
 }
@@ -636,13 +667,12 @@ function scheduleSummaryCacheSave() {
         if (!summary) continue;
         const { meta, failures, files, lastCommand, lastFailure, turnContext, partial } = guardState;
         entries[file] = { ino, mtimeMs, size, summary,
-          guard: { meta, failures, files: [...files], lastCommand, lastFailure, turnContext, partial } };
+          guard: { meta: sanitizeMetaForCache(meta), failures, files: [...files], lastCommand, lastFailure, turnContext, partial } };
       }
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = SUMMARY_CACHE_FILE + "." + process.pid + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
-      fs.renameSync(tmp, SUMMARY_CACHE_FILE);
-    } catch {}
+      atomicWriteFileSync(SUMMARY_CACHE_FILE, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
+    } catch (err) {
+      logger.warn("Failed to flush rollout-summary-cache.json", err);
+    }
   }, 300);
   summaryCacheTimer.unref();
 }
@@ -806,6 +836,7 @@ function readRolloutEntry(fd, file, stat, names, tracked, previous) {
     const lastEvent = guardState.pending === pending ? pendingEvent : parseJsonLines(guardState.pending.toString("utf8"))[0];
     const turnContext = (lastEvent && readTurnContext(lastEvent)) || guardState.turnContext;
     Object.assign(summary, {
+      cwd: turnContext?.cwd || summary.cwd || "",
       model: turnContext?.model ?? null,
       effort: turnContext?.effort ?? null,
       sandbox_mode: turnContext?.sandbox_mode ?? null,
@@ -876,7 +907,7 @@ function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, arch
   }
   scheduleSummaryCacheSave();
   summaries.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const normCwd = cwd ? (fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd)) : null;
+  const normCwd = cwd ? normalizePathForCompare(cwd) : null;
   const q = query?.trim().toLowerCase();
   const seen = new Map();
   const indexedIds = new Set();
@@ -891,7 +922,7 @@ function* scanRolloutThreads({ cwd, query, limit = 150, includeAll = false, arch
     metrics.total_input_tokens += summary.token_stats?.input_tokens || 0;
     metrics.total_cached_tokens += summary.token_stats?.cached_input_tokens || 0;
     if (!includeAll && summary.is_subthread) continue;
-    if (normCwd && (summary.cwd && fs.existsSync(summary.cwd) ? fs.realpathSync(summary.cwd) : summary.cwd) !== normCwd) continue;
+    if (normCwd && normalizePathForCompare(summary.cwd) !== normCwd) continue;
     if (q && !`${summary.thread_id} ${summary.thread_name} ${summary.cwd} ${summary.last_reply_preview}`.toLowerCase().includes(q)) continue;
     seen.set(summary.thread_id, summary);
   }
@@ -975,10 +1006,7 @@ function loadTrackedTasks() {
 }
 
 function saveTrackedTasks(tasks) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${TASKS_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(tasks.slice(0, 50), null, 2), "utf8");
-  fs.renameSync(tmp, TASKS_FILE);
+  atomicWriteFileSync(TASKS_FILE, JSON.stringify(tasks.slice(0, 50), null, 2), "utf8");
 }
 
 function upsertTrackedTask(entry) {
@@ -1173,8 +1201,10 @@ function inferRole(t, meta) {
 function taskMetadata(summary, meta) {
   const role = inferRole(summary, meta);
   const terminal = ["aborted", "failed"].includes(meta?.status) && meta.updated_at >= summary.mtime * 1000;
+  const managedRunning = appServerEngine.isManagedRunning(summary.thread_id);
+  const childRunning = activeChildren.has(summary.thread_id) && !activeChildren.get(summary.thread_id).stopped;
   return {
-    status: terminal ? meta.status : activeChildren.has(summary.thread_id) && !activeChildren.get(summary.thread_id).stopped ? "running" : summary.status,
+    status: terminal && !managedRunning ? meta.status : (managedRunning || childRunning) ? "running" : summary.status,
     error: terminal ? meta.error : summary.error,
     tracked: Boolean(meta),
     local_id: meta?.local_id || null,
@@ -1189,7 +1219,8 @@ function taskMetadata(summary, meta) {
     arena_id: meta?.arena_id, arena_side: meta?.arena_side, handoff_from: meta?.handoff_from,
     source_tag: meta ? "gemini" : "local",
     archived: Boolean(summary.archived),
-    stoppable: Boolean(activeChildren.has(summary.thread_id)),
+    stoppable: Boolean(activeChildren.has(summary.thread_id) || managedRunning),
+    engine: managedRunning ? "app-server" : (meta?.engine || undefined),
   };
 }
 
@@ -1198,18 +1229,21 @@ async function loadTaskBoard({ includeDoctor = false, ...args } = {}) {
   try {
     data = await buildTaskList(args);
   } catch (err) {
+    logger.error("loadTaskBoard failed", err);
     data = { generated_at: Date.now(), tasks: [], projects: [], running_count: 0, total_count: 0, error: err.message };
   }
   if (includeDoctor && (data.tasks.length === 0 || data.error)) {
-    data.doctor_hint = "可运行 app_doctor 或 codex_ctl.py doctor --json 检查环境。";
+    data.doctor_hint = "可运行 app_doctor 或 node bin/codex-ctl.mjs doctor --json 检查环境。";
     try {
-      data.doctor = await runCtl(["doctor", "--json"]);
+      data.doctor = await runNativeDoctor({ codexHome: CODEX_HOME, execImpl: execFileAsync, appServerStatus: appServerEngine.status() });
     } catch (err) {
       data.doctor = { ok: false, checks: [{ name: "doctor", ok: false, detail: err.message,
-        fix_hint: "检查 python3（>=3.9）是否在 PATH 中，以及插件脚本路径是否正确。" }] };
+        fix_hint: "检查 Codex CLI 是否已安装并登录。" }] };
     }
   }
   data.prefs = { ...prefs };
+  data.pending_approvals = appServerEngine.getPendingApprovals();
+  data.engine_status = appServerEngine.status();
   return data;
 }
 
@@ -1221,10 +1255,13 @@ async function buildTaskList({ cwd, query, limit = 150, archived = false } = {})
 
   const merged = liveThreads.map((t) => {
     const meta = byId.get(t.thread_id);
+    const cachedEntry = threadSummaryCache.get(t.rollout_path);
     return {
       ...t,
       ...taskMetadata({ ...t, archived }, meta),
-      guard_alert: shadowGuardAlert(threadSummaryCache.get(t.rollout_path).guardState, { ...meta, role: inferRole(t, meta) }),
+      guard_alert: cachedEntry?.guardState
+        ? shadowGuardAlert(cachedEntry.guardState, { ...meta, role: inferRole(t, meta) })
+        : (t.guard_alert ?? null),
     };
   });
 
@@ -1275,8 +1312,9 @@ async function buildTaskList({ cwd, query, limit = 150, archived = false } = {})
   // Group known project directories for folder sidebar & spawn directory picker
   const projMap = new Map();
   for (const t of merged) {
-    t.stoppable = Boolean(activeChildren.has(t.thread_id));
-    const dir = t.cwd || "(未指定目录)";
+    t.stoppable = Boolean(activeChildren.has(t.thread_id) || appServerEngine.isManagedRunning(t.thread_id));
+    const dir = t.cwd ? normalizeDisplayPath(t.cwd) : "(未指定目录)";
+    if (t.cwd) t.cwd = dir;
     if (!projMap.has(dir)) {
       projMap.set(dir, {
         cwd: dir,
@@ -1375,7 +1413,7 @@ server.registerTool(
       ui: { resourceUri: APP_URI },
       "com.google.antigravity/ui": {
         entrypoints: [
-          { type: "aux_pane", title: "Codex Tasks" },
+          { type: "aux_pane", title: "Codex Tasks", hideFloatingComposer: true },
           { type: "global", title: "Codex Tasks" },
         ],
       },
@@ -1486,7 +1524,7 @@ server.registerTool(
 
 server.registerTool(
   "app_set_prefs",
-  { title: "Set Board Preferences", description: "App-only tool to persist board settings including default model, effort, sandbox, worktree, language, theme, and notifications.",
+  { title: "Set Board Preferences", description: "App-only tool to persist board settings including default model, effort, sandbox, worktree, language, theme, sidebar width, engine mode, and notifications.",
     inputSchema: {
       notifications_enabled: z.boolean().optional(),
       locale_override: z.enum(["auto", "zh-CN", "en"]).optional(),
@@ -1495,8 +1533,11 @@ server.registerTool(
       default_effort: z.union([z.literal(""), z.enum(VALID_EFFORTS)]).optional(),
       default_sandbox: z.enum(["workspace-write", "read-only"]).optional(),
       default_worktree: z.boolean().optional(),
+      sidebar_width: z.number().int().min(260).max(480).optional(),
+      engine_mode: z.enum(["auto", "app-server", "cli"]).optional(),
+      approval_mode: z.enum(["guardian", "interactive"]).optional(),
     }, _meta: { ui: { visibility: ["app"] } } },
-  async ({ notifications_enabled, locale_override, theme_override, default_model, default_effort, default_sandbox, default_worktree }) => {
+  async ({ notifications_enabled, locale_override, theme_override, default_model, default_effort, default_sandbox, default_worktree, sidebar_width, engine_mode, approval_mode }) => {
     const nextModel = default_model !== undefined ? normalizeDefaultModel(default_model) : prefs.default_model;
     let nextEffort = default_effort !== undefined ? (default_effort === "" ? "" : normalizeEffort(default_effort) ?? "") : prefs.default_effort;
     if (default_model !== undefined && default_effort === undefined && nextEffort && !isEffortAllowedForModel(nextEffort, nextModel)) {
@@ -1510,11 +1551,11 @@ server.registerTool(
       default_effort: nextEffort,
       default_sandbox: default_sandbox ?? prefs.default_sandbox,
       default_worktree: default_worktree ?? prefs.default_worktree,
+      sidebar_width: sidebar_width ?? prefs.sidebar_width,
+      engine_mode: engine_mode ?? prefs.engine_mode,
+      approval_mode: approval_mode ?? prefs.approval_mode,
     };
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${PREFS_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, PREFS_FILE);
+    atomicWriteFileSync(PREFS_FILE, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
     prefs = next;
     return { content: [{ type: "text", text: "已保存看板设置" }], structuredContent: { ...prefs } };
   },
@@ -1547,12 +1588,16 @@ server.registerTool(
   "app_doctor",
   {
     title: "Check agy-codex-bridge Environment",
-    description: "App-only tool to check Codex, login, sessions, Python and kqueue availability.",
+    description: "App-only tool to check Codex CLI, login, sessions, Node runtime, native codex doctor diagnostics, and App-Server engine status.",
     inputSchema: {},
     _meta: { ui: { visibility: ["app"] } },
   },
   async () => {
-    const data = await runCtl(["doctor", "--json"]);
+    const data = await runNativeDoctor({
+      codexHome: CODEX_HOME,
+      execImpl: execFileAsync,
+      appServerStatus: appServerEngine.status(),
+    });
     return {
       content: [{ type: "text", text: data.ok ? "环境自检通过" : `环境自检异常：${data.checks.filter((check) => !check.ok).map((check) => check.name).join("、")}` }],
       structuredContent: data,
@@ -1576,39 +1621,59 @@ async function readThreadTimeline(thread_id, limit = 40, { refreshGit = false } 
     if (!pending) throw new Error(`Thread '${thread_id}' not found or ambiguous`);
     const status = pending.status === "spawning" ? "running" : pending.status;
     const id = pending.thread_id || pending.local_id;
-    return { ...pending, ...taskMetadata({ ...pending, thread_id: id, status, originator_kind: "headless" }, pending), thread_id: id, timeline: [], changed_files: [], guard_alert: null, live_tail: liveTail(id, status) };
+    const liveSnap = appServerEngine.getLiveSnapshot(id, 0);
+    return {
+      ...pending,
+      ...taskMetadata({ ...pending, thread_id: id, status, originator_kind: "headless" }, pending),
+      thread_id: id,
+      timeline: [],
+      changed_files: [],
+      guard_alert: null,
+      live_tail: liveSnap.managed && liveSnap.live_tail?.length ? liveSnap.live_tail : liveTail(id, status),
+      streaming_text: liveSnap.managed ? liveSnap.streaming_text : "",
+      pending_approvals: liveSnap.approvals || [],
+    };
   }
   const gitPromise = gitChanges(summary.cwd, { force: refreshGit });
   const file = summary.rollout_path;
-  const { mtimeMs, size, guardState } = threadSummaryCache.get(file);
+  const cacheEntry = threadSummaryCache.get(file);
+  const statFallback = cacheEntry ? null : fs.statSync(file, { throwIfNoEntry: false });
+  const mtimeMs = cacheEntry?.mtimeMs ?? statFallback?.mtimeMs ?? (summary.mtime * 1000);
+  const size = cacheEntry?.size ?? statFallback?.size ?? summary.size_bytes ?? 0;
+  const guardState = cacheEntry?.guardState ?? null;
+
   let cached = threadTimelineCache.get(file);
   if (!cached || cached.mtimeMs !== mtimeMs || cached.size !== size) {
     cached = { mtimeMs, size, timelines: new Map() };
     threadTimelineCache.set(file, cached);
   }
-  let timelinePromise = cached.timelines.get(limit);
-  if (!timelinePromise) {
-    if (summary.archived) {
-      // The CLI resolver only searches sessions; reuse its parser with the located archive path.
-      const script = "import sys,json; sys.path.insert(0,sys.argv[1]); import codex_ctl; print(json.dumps(codex_ctl.read_thread_timeline(sys.argv[2],limit=int(sys.argv[3])),ensure_ascii=False))";
-      timelinePromise = execPython(
-        ["-c", script, path.dirname(CODEX_CTL), file, String(limit)],
-        { timeout: 15000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: "utf-8" } })
-        .then(({ stdout }) => JSON.parse(stdout));
-    } else timelinePromise = runCtl(["timeline", "--thread", summary.thread_id, "--limit", String(limit), "--json"]);
+  let timeline = cached.timelines.get(limit);
+  if (!timeline) {
+    timeline = readThreadTimelineNative(file, { limit });
+    cached.timelines.set(limit, { ...timeline, status: timeline.status === "stale" ? "running" : timeline.status });
   }
-  const [timeline, git] = await Promise.all([timelinePromise, gitPromise]);
-  cached.timelines.set(limit, { ...timeline, status: timeline.status === "stale" ? "running" : timeline.status });
+  const git = await gitPromise;
   const meta = tracked.find((task) => task.thread_id === summary.thread_id);
   const tl = { ...refreshRolloutState({ ...summary, ...cached.timelines.get(limit), thread_name: summary.thread_name }, mtimeMs), ...git };
   Object.assign(tl, taskMetadata({ ...summary, status: tl.status }, meta));
-  tl.guard_alert = shadowGuardAlert(guardState, { ...meta, role: tl.role });
-  const files = parseGitFiles(tl.cwd, tl.git_status).map((file) => ({
-    ...file,
-    added: tl.git_numstat?.[file.rel]?.added ?? null,
-    deleted: tl.git_numstat?.[file.rel]?.deleted ?? null,
+  tl.guard_alert = guardState ? shadowGuardAlert(guardState, { ...meta, role: tl.role }) : (tl.guard_alert ?? null);
+  const files = parseGitFiles(tl.cwd, tl.git_status).map((f) => ({
+    ...f,
+    added: tl.git_numstat?.[f.rel]?.added ?? null,
+    deleted: tl.git_numstat?.[f.rel]?.deleted ?? null,
   }));
-  return { ...tl, changed_files: files, live_tail: liveTail(summary.thread_id, tl.status) };
+  const liveSnap = appServerEngine.getLiveSnapshot(summary.thread_id, 0);
+  const combinedLiveTail = liveSnap.managed && liveSnap.live_tail?.length
+    ? liveSnap.live_tail
+    : liveTail(summary.thread_id, tl.status);
+  return {
+    ...tl,
+    changed_files: files,
+    live_tail: combinedLiveTail,
+    streaming_text: liveSnap.managed && tl.status === "running" ? (liveSnap.streaming_text || "") : "",
+    pending_approvals: liveSnap.approvals || [],
+    live_rev: liveSnap.rev || 0,
+  };
 }
 
 server.registerTool(
@@ -1644,9 +1709,17 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   async ({ thread_id, file }) => {
-    const args = ["diff", "--thread", thread_id, "--json"];
-    if (file) args.push("--file", file);
-    const data = await runCtl(args);
+    const threads = await listRolloutThreadsAsync({ limit: 0, includeAll: true });
+    let summary = threads.find((t) => t.thread_id === thread_id || t.thread_id.startsWith(thread_id));
+    if (!summary) {
+      const archived = await listRolloutThreadsAsync({ limit: 0, includeAll: true, archived: true });
+      summary = archived.find((t) => t.thread_id === thread_id || t.thread_id.startsWith(thread_id));
+    }
+    const meta = loadTrackedTasks().find((t) => t.thread_id === thread_id || t.local_id === thread_id);
+    const cwd = summary?.cwd || meta?.cwd;
+    if (!cwd) throw new Error(`Thread '${thread_id}' not found or has no working directory`);
+    const diffData = await readWorkspaceDiff(cwd, file, execFileAsync);
+    const data = { thread_id: summary?.thread_id || thread_id, ...diffData };
     gitChangesCache.delete(data.cwd);
     return {
       content: [{ type: "text", text: data.diff || "No changes." }],
@@ -1659,11 +1732,21 @@ server.registerTool(
   "app_stop_task",
   {
     title: "Stop Codex Worker",
-    description: "App-only tool to stop a worker started by this board server.",
+    description: "App-only tool to gracefully interrupt an App-Server turn or stop a worker started by this board server.",
     inputSchema: { thread_id: z.string().min(1) },
     _meta: { ui: { visibility: ["app"] } },
   },
   async ({ thread_id }) => {
+    if (appServerEngine.isManagedRunning(thread_id)) {
+      const res = await appServerEngine.interruptTurn({ threadId: thread_id });
+      const managed = appServerEngine.getManagedState(thread_id);
+      if (managed?.cwd) gitChangesCache.delete(managed.cwd);
+      try { upsertTrackedTask({ thread_id, status: "aborted" }); } catch (err) { logger.warn("upsertTrackedTask failed on interrupt", err); }
+      return {
+        content: [{ type: "text", text: `Gracefully interrupted ${thread_id}` }],
+        structuredContent: res,
+      };
+    }
     const worker = activeChildren.get(thread_id);
     if (!worker) throw new Error("仅支持停止由当前看板服务启动且仍在运行的 Codex 进程。");
     if (!worker.stopped) {
@@ -1683,6 +1766,35 @@ server.registerTool(
   },
 );
 
+async function runNativeCodexSubcommand(subArgs, timeoutMs = 15000) {
+  const { command, args } = resolveCodexCommand(findCodexBin(), subArgs, process.platform);
+  return execFileAsync(command, args, {
+    timeout: timeoutMs,
+    windowsHide: true,
+    env: { ...process.env, CODEX_HOME },
+  });
+}
+
+function safeUnlinkRolloutFile(rolloutPath) {
+  if (!rolloutPath || !fs.existsSync(rolloutPath)) return false;
+  try {
+    const lstat = fs.lstatSync(rolloutPath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) return false;
+    const baseName = path.basename(rolloutPath);
+    if (!baseName.startsWith("rollout-") || !baseName.endsWith(".jsonl")) return false;
+    const realTarget = normalizePathForCompare(rolloutPath);
+    const allowedRoots = [
+      normalizePathForCompare(path.join(CODEX_HOME, "sessions")),
+      normalizePathForCompare(path.join(CODEX_HOME, "archived_sessions")),
+    ];
+    if (!allowedRoots.some((root) => realTarget.startsWith(root + path.sep))) return false;
+    fs.rmSync(rolloutPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 server.registerTool(
   "app_archive_task",
   {
@@ -1694,8 +1806,18 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   async ({ thread_id }) => {
-    const res = await runCtl(["archive", "--thread", thread_id, "--json"], 15000);
+    const { stdout, stderr } = await runNativeCodexSubcommand(["archive", thread_id], 15000);
     if (loadTrackedTasks().some((task) => task.thread_id === thread_id)) upsertTrackedTask({ thread_id, archived: true });
+    const sessionsRoot = path.join(CODEX_HOME, "sessions") + path.sep;
+    for (const [file, entry] of threadSummaryCache) {
+      if (file.startsWith(sessionsRoot) && entry.summary?.thread_id === thread_id) {
+        threadSummaryCache.delete(file);
+        threadTimelineCache.delete(file);
+        summaryCacheDirty = true;
+      }
+    }
+    scheduleSummaryCacheSave();
+    const res = { status: "archived", thread_id, returncode: 0, stdout: String(stdout || "").trim(), stderr: String(stderr || "").trim() };
     return {
       content: [{ type: "text", text: `Archived ${thread_id}` }],
       structuredContent: res,
@@ -1716,6 +1838,9 @@ server.registerTool(
   async ({ thread_id }) => {
     const trackedList = loadTrackedTasks();
     const trackedEntry = trackedList.find((t) => t.thread_id === thread_id || t.local_id === thread_id);
+    if (appServerEngine.isManagedRunning(thread_id)) {
+      try { await appServerEngine.interruptTurn({ threadId: thread_id }); } catch {}
+    }
     const worker = activeChildren.get(thread_id) || (trackedEntry?.local_id ? activeChildren.get(trackedEntry.local_id) : undefined);
     if (worker) {
       worker.stopped = true;
@@ -1729,14 +1854,26 @@ server.registerTool(
     liveLogBuffers.delete(thread_id);
     if (trackedEntry?.local_id) liveLogBuffers.delete(trackedEntry.local_id);
 
-    const activeMatch = listRolloutThreads({ limit: 0, includeAll: true }).find((t) => t.thread_id === thread_id);
-    const archivedMatch = activeMatch ? null : listRolloutThreads({ limit: 0, includeAll: true, archived: true }).find((t) => t.thread_id === thread_id);
+    const activeMatch = (await listRolloutThreadsAsync({ limit: 0, includeAll: true })).find((t) => t.thread_id === thread_id);
+    const archivedMatch = activeMatch ? null : (await listRolloutThreadsAsync({ limit: 0, includeAll: true, archived: true })).find((t) => t.thread_id === thread_id);
     const matchedRollout = activeMatch || archivedMatch;
 
     let res = { status: "deleted", method: "tracked-only", thread_id };
     if (matchedRollout || !thread_id.startsWith("spawn-")) {
       if (matchedRollout || !trackedEntry) {
-        res = await runCtl(["delete", "--thread", thread_id, "--json"], 20000);
+        try {
+          const { stdout } = await runNativeCodexSubcommand(["delete", "--force", thread_id], 20000);
+          if (matchedRollout?.rollout_path && fs.existsSync(matchedRollout.rollout_path)) {
+            safeUnlinkRolloutFile(matchedRollout.rollout_path);
+          }
+          res = { status: "deleted", method: "codex-delete", thread_id, stdout: String(stdout || "").trim() };
+        } catch (err) {
+          if (matchedRollout?.rollout_path && safeUnlinkRolloutFile(matchedRollout.rollout_path)) {
+            res = { status: "deleted", method: "rollout-unlink", thread_id, rollout_path: matchedRollout.rollout_path };
+          } else {
+            throw err;
+          }
+        }
       }
     }
 
@@ -1772,16 +1909,16 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   async ({ cwd, keep_recent = 3 }) => {
-    const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
-    const threads = listRolloutThreads({ cwd: resolvedCwd, limit: 0, includeAll: true });
+    const resolvedCwd = path.resolve(expandHome(cwd));
+    const threads = await listRolloutThreadsAsync({ cwd: resolvedCwd, limit: 0, includeAll: true });
     const history = threads
-      .filter((t) => t.status !== "running" && !activeChildren.has(t.thread_id))
+      .filter((t) => t.status !== "running" && !activeChildren.has(t.thread_id) && !appServerEngine.isManagedRunning(t.thread_id))
       .sort((a, b) => b.mtime - a.mtime);
     const archived_ids = [];
     const failed_ids = [];
     for (const t of history.slice(keep_recent)) {
       try {
-        await runCtl(["archive", "--thread", t.thread_id, "--json"]);
+        await runNativeCodexSubcommand(["archive", t.thread_id], 15000);
         archived_ids.push(t.thread_id);
       } catch {
         failed_ids.push(t.thread_id);
@@ -1833,7 +1970,7 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   async ({ thread_id, message, resume = true, model, effort }) => {
-    const threads = listRolloutThreads({ limit: 0, includeAll: true });
+    const threads = await listRolloutThreadsAsync({ limit: 0, includeAll: true });
     const summary = threads.find((t) => t.thread_id === thread_id);
     const meta = loadTrackedTasks().find((t) => t.thread_id === thread_id);
     if (!summary && !meta) throw new Error(`Thread '${thread_id}' not found`);
@@ -1841,6 +1978,25 @@ server.registerTool(
     const sandbox = summary?.sandbox_mode || meta?.sandbox || WORKER_ROLES[role].defaultSandbox;
     const allowed_files = meta?.allowed_files;
     const boardMessage = `[From Antigravity Codex Board]\n${WORKER_ROLES[role].instruction}\n${allowed_files?.length ? `只允许修改以下文件：\n${allowed_files.map((file) => `- ${file}`).join("\n")}\n` : ""}\n${message}`;
+
+    // If this thread is actively running inside our AppServerEngine, steer it live via turn/steer!
+    if (appServerEngine.isManagedRunning(thread_id)) {
+      try {
+        const steered = await appServerEngine.steerTurn({ threadId: thread_id, message: boardMessage });
+        upsertTrackedTask({ thread_id, status: "running", role, sandbox, allowed_files, last_guidance: message.slice(0, 160) });
+        return {
+          content: [{ type: "text", text: `Steered live turn for ${thread_id}` }],
+          structuredContent: {
+            ...steered,
+            status: "steered",
+            ...(model || effort ? { override_applied: false, model_note_code: "queued_override_not_applied" } : {}),
+          },
+        };
+      } catch (err) {
+        logger.warn("turn/steer failed; falling back to queue/resume", err);
+      }
+    }
+
     let res;
     let needsResume = String(summary?.originator || "").toLowerCase() === "codex_exec" && !activeChildren.has(thread_id);
     if (!needsResume) {
@@ -1993,7 +2149,7 @@ async function spawnTask(args) {
 
 async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, worktree = false, model, effort, handoff_from, allowed_files, arena_id, arena_side, resume_thread_id }) {
   if (effort !== undefined && !VALID_EFFORTS.includes(effort)) throw new Error(`Invalid effort: ${effort}`);
-  const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
+  const resolvedCwd = path.resolve(expandHome(cwd));
   if (!fs.existsSync(resolvedCwd)) {
     throw new Error(`Directory does not exist: ${resolvedCwd}`);
   }
@@ -2006,6 +2162,73 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
   const localId = `spawn-${Date.now()}-${++workerSequence}`;
   const taskLabel = (label || message.slice(0, 32)).trim();
   const allowedFiles = allowed_files ?? parseAllowedFiles(message);
+  const developerInstructions = `${WORKER_ROLES[role].instruction}${allowedFiles.length ? `\n只允许修改以下文件：\n${allowedFiles.map((f) => `- ${f}`).join("\n")}` : ""}`;
+
+  // Dual-Engine routing: prefer AppServerEngine for managed headless workers when healthy and not requiring CLI --worktree.
+  const chosenEngine = chooseExecutionEngine({
+    appServerEngine,
+    enginePref: prefs.engine_mode,
+    worktree,
+    isDesktopThread: false,
+    threadId: resume_thread_id || null,
+    codexHome: CODEX_HOME,
+  });
+
+  if (chosenEngine === "app-server" && prefs.engine_mode !== "cli") {
+    try {
+      const approvalsReviewer = prefs.approval_mode === "guardian" ? "guardian_subagent" : "user";
+      const engineRes = resume_thread_id
+        ? await appServerEngine.resumeAndStartTurn({
+            threadId: resume_thread_id,
+            cwd: resolvedCwd,
+            message,
+            sandbox: effectiveSandbox,
+            model: effectiveModel,
+            effort: effectiveEffort,
+            approvalsReviewer,
+          })
+        : await appServerEngine.startWorker({
+            cwd: resolvedCwd,
+            message,
+            developerInstructions,
+            sandbox: effectiveSandbox,
+            model: effectiveModel,
+            effort: effectiveEffort,
+            approvalsReviewer,
+          });
+      gitChangesCache.delete(resolvedCwd);
+      upsertTrackedTask({
+        local_id: localId,
+        thread_id: engineRes.thread_id,
+        archived: false,
+        label: taskLabel,
+        role,
+        cwd: resolvedCwd,
+        status: "running",
+        engine: "app-server",
+        prompt_preview: message.slice(0, 140),
+        ...(!resume_thread_id ? { model: effectiveModel, effort: effectiveEffort } : {}),
+        sandbox: effectiveSandbox,
+        ...(allowed_files !== undefined || allowedFiles.length ? { allowed_files: allowedFiles } : {}),
+        ...(arena_id ? { arena_id, arena_side } : {}),
+        ...(handoff_from ? { handoff_from } : {}),
+      });
+      return {
+        status: "running",
+        engine: "app-server",
+        local_id: localId,
+        thread_id: engineRes.thread_id,
+        turn_id: engineRes.turn_id,
+        label: taskLabel,
+        role,
+        cwd: resolvedCwd,
+        ...(handoff_from ? { handoff_from } : {}),
+      };
+    } catch (err) {
+      logger.warn("AppServerEngine spawn failed; falling back to CLI engine", err);
+    }
+  }
+
   upsertTrackedTask({
     local_id: localId,
     ...(resume_thread_id ? { thread_id: resume_thread_id, archived: false } : {}),
@@ -2013,6 +2236,7 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
     role,
     cwd: resolvedCwd,
     status: "spawning",
+    engine: "cli",
     prompt_preview: message.slice(0, 140),
     ...(!resume_thread_id ? { model: effectiveModel, effort: effectiveEffort } : {}),
     sandbox: effectiveSandbox,
@@ -2060,7 +2284,11 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
   let processError = "";
   child.on("error", (err) => {
     processError = err.message;
-    upsertTrackedTask({ local_id: localId, status: "failed", error: err.message });
+    try {
+      upsertTrackedTask({ local_id: localId, status: "failed", error: err.message });
+    } catch (writeErr) {
+      logger.error("Failed to persist worker error state", writeErr);
+    }
   });
   let stderr = "";
   let stderrBuf = "";
@@ -2084,14 +2312,18 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
       worker.threadId = boundThreadId;
       migrateLiveLogs(localId, boundThreadId);
       activeChildren.set(boundThreadId, worker);
-      upsertTrackedTask({
-        local_id: localId,
-        thread_id: boundThreadId,
-        label: taskLabel,
-        role,
-        cwd: resolvedCwd,
-        status: worker.stopped ? "aborted" : "running",
-      });
+      try {
+        upsertTrackedTask({
+          local_id: localId,
+          thread_id: boundThreadId,
+          label: taskLabel,
+          role,
+          cwd: resolvedCwd,
+          status: worker.stopped ? "aborted" : "running",
+        });
+      } catch (writeErr) {
+        logger.error("Failed to persist thread.started state", writeErr);
+      }
     }
     logWorkerEvent(boundThreadId || localId, ev);
   };
@@ -2112,13 +2344,17 @@ async function spawnCodexWorker({ cwd, message, label, role = "dev", sandbox, wo
     activeChildren.delete(localId);
     if (boundThreadId) activeChildren.delete(boundThreadId);
     clearTimeout(worker.stopTimer);
-    upsertTrackedTask({
-      local_id: localId,
-      thread_id: boundThreadId || undefined,
-      role,
-      status: worker.stopped ? "aborted" : (code === 0 ? "idle" : "failed"),
-      error: worker.stopped || code === 0 ? undefined : (processError || stderr.trim() || `Codex exited with ${signal ? `signal ${signal}` : `code ${code}`}`),
-    });
+    try {
+      upsertTrackedTask({
+        local_id: localId,
+        thread_id: boundThreadId || undefined,
+        role,
+        status: worker.stopped ? "aborted" : (code === 0 ? "idle" : "failed"),
+        error: worker.stopped || code === 0 ? undefined : (processError || stderr.trim() || `Codex exited with ${signal ? `signal ${signal}` : `code ${code}`}`),
+      });
+    } catch (writeErr) {
+      logger.error("Failed to persist worker close state", writeErr);
+    }
     const cleanup = setTimeout(() => {
       liveLogBuffers.delete(localId);
       if (boundThreadId) liveLogBuffers.delete(boundThreadId);
@@ -2145,10 +2381,7 @@ function loadArenas() {
 }
 
 function saveArenas(arenas) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${ARENAS_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(arenas, null, 2), "utf8");
-  fs.renameSync(tmp, ARENAS_FILE);
+  atomicWriteFileSync(ARENAS_FILE, JSON.stringify(arenas, null, 2), "utf8");
 }
 
 async function gitNumstat(cwd, baseRef = "HEAD") {
@@ -2217,9 +2450,9 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   async ({ cwd, prompt, title, role_a = "dev", role_b = "dev", model_a, model_b, effort_a, effort_b, note_a, note_b }) => {
-    const resolvedCwd = path.resolve(cwd.replace(/^~(?=$|\/)/, os.homedir()));
+    const resolvedCwd = path.resolve(expandHome(cwd));
     const arena_id = `arena-${Date.now().toString(36)}`;
-    const prep = await runCtl(["arena-prep", "--cwd", resolvedCwd, "--arena-id", arena_id, "--json"]);
+    const prep = await arenaPrep({ cwd: resolvedCwd, arenaId: arena_id, codexHome: CODEX_HOME, execImpl: execFileAsync });
     const arena = { arena_id, title: title?.trim() || stripPreview(prompt).slice(0, 48), repo_cwd: prep.repo,
       base_branch: prep.base_branch, base_sha: prep.base_sha, prompt, status: "running", created_at: Date.now(),
       candidates: [
@@ -2232,17 +2465,25 @@ server.registerTool(
         const worker = await spawnCodexWorker({ cwd: candidate.worktree_path,
           message: `你是同题擂台 ${candidate.side} 路，请独立完成以下任务。\n\n${prompt}${candidate.note ? `\n\n本路补充要求：\n${candidate.note}` : ""}`,
           label: `${arena.title} · ${candidate.side}`, role: candidate.role, model: candidate.model, effort: candidate.effort, arena_id, arena_side: candidate.side });
-        Object.assign(candidate, { local_id: worker.local_id, thread_id: null, status: "running" });
+        Object.assign(candidate, { local_id: worker.local_id, thread_id: worker.thread_id || null, status: "running" });
       }
     } catch (error) {
       await Promise.all(arena.candidates.map((candidate) => {
+        if (candidate.thread_id && appServerEngine.isManagedRunning(candidate.thread_id)) {
+          return appServerEngine.interruptTurn({ threadId: candidate.thread_id }).catch(() => {});
+        }
         const worker = activeChildren.get(candidate.local_id);
         if (!worker) return;
         worker.stopped = true;
         return new Promise((resolve) => { worker.child.once("close", resolve); worker.child.kill("SIGTERM"); });
       }));
-      await runCtl(["arena-discard", "--repo", prep.repo, "--worktree", prep.worktree_a, "--worktree", prep.worktree_b,
-        "--branch", prep.branch_a, "--branch", prep.branch_b, "--json"], 60000);
+      await arenaDiscard({
+        repo: prep.repo,
+        worktrees: [prep.worktree_a, prep.worktree_b],
+        branches: [prep.branch_a, prep.branch_b],
+        codexHome: CODEX_HOME,
+        execImpl: execFileAsync,
+      });
       saveArenas(loadArenas().filter((entry) => entry.arena_id !== arena_id));
       throw error;
     }
@@ -2257,9 +2498,13 @@ server.registerTool(
     inputSchema: {}, _meta: { ui: { visibility: ["app"] } } },
   async () => {
     const stored = loadArenas();
+    const [archivedList, activeList] = await Promise.all([
+      listRolloutThreadsAsync({ limit: 0, includeAll: true, archived: true }),
+      listRolloutThreadsAsync({ limit: 0, includeAll: true }),
+    ]);
     const threads = new Map([
-      ...listRolloutThreads({ limit: 0, includeAll: true, archived: true }).map((thread) => [thread.thread_id, { ...thread, archived: true }]),
-      ...listRolloutThreads({ limit: 0, includeAll: true }).map((thread) => [thread.thread_id, thread]),
+      ...archivedList.map((thread) => [thread.thread_id, { ...thread, archived: true }]),
+      ...activeList.map((thread) => [thread.thread_id, thread]),
     ]);
     const observations = new Map(await Promise.all(stored.map(async (arena) => {
       const stats = new Map();
@@ -2300,19 +2545,32 @@ server.registerTool(
     const arena = arenas.find((entry) => entry.arena_id === arena_id);
     if (!arena) throw new Error(`Arena '${arena_id}' not found`);
     if (["merged", "discarded"].includes(arena.status)) throw new Error(`Arena is already ${arena.status}`);
-    if (arena.candidates.some((candidate) => activeChildren.has(candidate.local_id) || activeChildren.has(candidate.thread_id))) {
+    if (arena.candidates.some((candidate) => activeChildren.has(candidate.local_id) || activeChildren.has(candidate.thread_id) || (candidate.thread_id && appServerEngine.isManagedRunning(candidate.thread_id)))) {
       throw new Error("请先停止擂台中仍在运行的 Codex Worker，再采纳或丢弃结果。");
     }
     const [a, b] = arena.candidates;
     let result;
     if (action === "discard") {
-      result = await runCtl(["arena-discard", "--repo", arena.repo_cwd, "--worktree", a.worktree_path, "--worktree", b.worktree_path,
-        "--branch", a.branch_name, "--branch", b.branch_name, "--json"], 60000);
+      result = await arenaDiscard({
+        repo: arena.repo_cwd,
+        worktrees: [a.worktree_path, b.worktree_path],
+        branches: [a.branch_name, b.branch_name],
+        codexHome: CODEX_HOME,
+        execImpl: execFileAsync,
+      });
     } else {
       const win = action === "adopt_a" ? a : b;
       const lose = action === "adopt_a" ? b : a;
-      result = await runCtl(["arena-merge", "--repo", arena.repo_cwd, "--worktree", win.worktree_path, "--branch", win.branch_name,
-        "--expected-branch", arena.base_branch, "--cleanup-worktree", lose.worktree_path, "--cleanup-branch", lose.branch_name, "--json"], 60000);
+      result = await arenaMerge({
+        repo: arena.repo_cwd,
+        worktree: win.worktree_path,
+        branch: win.branch_name,
+        expectedBranch: arena.base_branch,
+        cleanupWorktree: lose.worktree_path,
+        cleanupBranch: lose.branch_name,
+        codexHome: CODEX_HOME,
+        execImpl: execFileAsync,
+      });
       if (result.status !== "conflict") arena.winner_side = win.side;
     }
     for (const cwd of [arena.repo_cwd, a.worktree_path, b.worktree_path]) gitChangesCache.delete(cwd);
@@ -2386,6 +2644,197 @@ server.registerTool(
     }
   },
 );
+
+server.registerTool(
+  "app_fork_task",
+  {
+    title: "Fork Codex Session",
+    description: "App-only tool to natively fork an existing Codex thread (preserving Prompt Cache & full history, optionally at a specific turn).",
+    inputSchema: {
+      thread_id: z.string().min(1),
+      last_turn_id: z.string().min(1).optional(),
+      message: z.string().optional(),
+      model: z.string().min(1).optional(),
+      effort: z.enum(VALID_EFFORTS).optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ thread_id, last_turn_id, message, model, effort }) => {
+    const threads = await listRolloutThreadsAsync({ limit: 0, includeAll: true });
+    const summary = threads.find((t) => t.thread_id === thread_id);
+    const meta = loadTrackedTasks().find((t) => t.thread_id === thread_id);
+    const cwd = summary?.cwd || meta?.cwd;
+    const role = inferRole(summary || meta || {}, meta);
+    const sandbox = summary?.sandbox_mode || meta?.sandbox || WORKER_ROLES[role].defaultSandbox;
+    const res = await appServerEngine.forkThread({
+      threadId: thread_id,
+      lastTurnId: last_turn_id || null,
+      cwd,
+      model: model || undefined,
+      effort: effort || undefined,
+      sandbox,
+      message: message || null,
+    });
+    upsertTrackedTask({
+      thread_id: res.thread_id,
+      label: `${meta?.label || summary?.thread_name || thread_id.slice(0, 8)} · Fork`,
+      role,
+      cwd: cwd || "",
+      status: message?.trim() ? "running" : "idle",
+      engine: "app-server",
+      sandbox,
+      model: model ?? summary?.model ?? null,
+      effort: effort ?? null,
+    });
+    return {
+      content: [{ type: "text", text: `Forked ${thread_id} -> ${res.thread_id}` }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  "app_review_start",
+  {
+    title: "Start Native Codex Code Review",
+    description: "App-only tool to launch Codex's native code review pipeline on uncommitted changes, a base branch, or a commit.",
+    inputSchema: {
+      cwd: z.string().min(1),
+      mode: z.enum(["uncommitted", "base", "commit"]).optional(),
+      base_branch: z.string().min(1).optional(),
+      commit_sha: z.string().min(1).optional(),
+      model: z.string().min(1).optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ cwd, mode = "uncommitted", base_branch, commit_sha, model }) => {
+    const resolvedCwd = path.resolve(expandHome(cwd));
+    const target = mode === "base" && base_branch
+      ? { type: "baseBranch", branch: base_branch }
+      : mode === "commit" && commit_sha
+        ? { type: "commit", sha: commit_sha }
+        : { type: "uncommittedChanges" };
+    const effectiveModel = model?.trim() || prefs.default_model || null;
+    const res = await appServerEngine.startReview({ cwd: resolvedCwd, target, model: effectiveModel });
+    upsertTrackedTask({
+      thread_id: res.thread_id,
+      label: `代码审查 · ${path.basename(resolvedCwd)}`,
+      role: "review",
+      cwd: resolvedCwd,
+      status: "running",
+      sandbox: "read-only",
+      engine: "app-server",
+      model: effectiveModel,
+    });
+    return {
+      content: [{ type: "text", text: `Started native Codex review (${res.thread_id})` }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  "app_compact_task",
+  {
+    title: "Compact Codex Thread Context",
+    description: "App-only tool to trigger native Codex context compaction on a thread in place.",
+    inputSchema: { thread_id: z.string().min(1) },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ thread_id }) => {
+    const res = await appServerEngine.compactThread({ threadId: thread_id });
+    return {
+      content: [{ type: "text", text: `Started compaction for ${thread_id}` }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  "app_poll_live",
+  {
+    title: "Poll Live Streaming Delta",
+    description: "App-only tool to fetch lightweight in-memory streaming text, command tail, plan, and pending approvals for an active App-Server thread.",
+    inputSchema: {
+      thread_id: z.string().min(1),
+      since_rev: z.number().int().min(0).optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ thread_id, since_rev = 0 }) => {
+    const snap = appServerEngine.getLiveSnapshot(thread_id, since_rev);
+    return {
+      content: [{ type: "text", text: `rev=${snap.rev}` }],
+      structuredContent: snap,
+    };
+  },
+);
+
+server.registerTool(
+  "app_respond_approval",
+  {
+    title: "Respond to Codex Approval Request",
+    description: "App-only tool to approve, decline, or answer an interactive Codex App-Server approval/input prompt.",
+    inputSchema: {
+      request_id: z.string().min(1),
+      decision: z.enum(["accept", "acceptForSession", "decline", "cancel"]).optional(),
+      answers: z.record(z.string(), z.any()).optional(),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ request_id, decision = "accept", answers }) => {
+    const res = appServerEngine.respondApproval(request_id, { decision, answers: answers || null });
+    return {
+      content: [{ type: "text", text: `Approval ${request_id}: ${decision}` }],
+      structuredContent: res,
+    };
+  },
+);
+
+server.registerTool(
+  "app_get_rate_limits",
+  {
+    title: "Get Codex Account Rate Limits",
+    description: "App-only tool to read current Codex account rate limits and usage quotas via App-Server.",
+    inputSchema: { force: z.boolean().optional() },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ force = false }) => {
+    try {
+      const data = await appServerEngine.readRateLimits({ force });
+      return {
+        content: [{ type: "text", text: "Rate limits loaded" }],
+        structuredContent: { available: true, ...data },
+      };
+    } catch (err) {
+      return {
+        content: [{ type: "text", text: `Rate limits unavailable: ${err.message}` }],
+        structuredContent: { available: false, error: err.message },
+      };
+    }
+  },
+);
+
+function installProcessGuards() {
+  if (typeof process?.on !== "function") return;
+  process.on("uncaughtException", (err) => {
+    logger.error("Uncaught exception in codex-board server (process kept alive)", err);
+  });
+  process.on("unhandledRejection", (reason) => {
+    logger.error("Unhandled promise rejection in codex-board server", reason instanceof Error ? reason : String(reason));
+  });
+  const shutdown = () => {
+    try { appServerEngine.stop(); } catch {}
+    for (const [, worker] of activeChildren) {
+      try { clearTimeout(worker.stopTimer); } catch {}
+    }
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin?.on?.("end", shutdown);
+  process.stdin?.on?.("close", shutdown);
+}
+installProcessGuards();
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

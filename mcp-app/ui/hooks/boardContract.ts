@@ -1,7 +1,7 @@
 import type { Locale } from "../i18n";
 import type {
-  Arena, BoardMetrics, BoardPrefs, DetailTab, DoctorReport, FilterMode, ModelCatalog,
-  ProjectGroup, TaskItem, ThreadDetail, UpdateStatus, ViewMode, WorkerRole,
+  Arena, BoardMetrics, BoardPrefs, DetailTab, DoctorReport, EngineStatus, FilterMode, ModelCatalog,
+  PendingApproval, ProjectGroup, TaskItem, ThreadDetail, UpdateStatus, ViewMode, WorkerRole,
 } from "../types";
 
 export interface SpawnTaskInput {
@@ -72,7 +72,11 @@ export interface BoardController {
   initialSettled: boolean;
   listError: string | null;
   defaultCwd: string;
+  connected: boolean;
   canMessageHost: boolean;
+  canUpdateContext: boolean;
+  pendingApprovals: PendingApproval[];
+  engineStatus: EngineStatus | null;
   notificationsEnabled: boolean;
   locale: Locale;
   nowTick: number;
@@ -99,6 +103,10 @@ export interface BoardController {
   cleaning: Record<string, boolean>;
   guardBusy: Record<string, boolean>;
   reviewingDiff: Record<string, boolean>;
+  forking: Record<string, boolean>;
+  compacting: Record<string, boolean>;
+  respondingApproval: Record<string, boolean>;
+  reviewStarting: boolean;
 
   // Diff cache (keyed by `${threadId}::${rel}`)
   diffs: Record<string, { diff: string; truncated: boolean }>;
@@ -135,8 +143,15 @@ export interface BoardController {
   resolveArena: (arenaId: string, act: "a" | "b" | "discard") => Promise<ActionResult>;
   judgeArena: (arenaId: string) => Promise<void>;
   askGeminiReview: (detail: ThreadDetail) => Promise<void>;
+  reviewInNewGeminiChat: (detail: ThreadDetail) => Promise<void>;
+  attachToGemini: (detail: ThreadDetail, singleRel?: string) => Promise<void>;
   askGuardIntervention: (task: TaskItem) => Promise<void>;
   sendDiffReview: (detail: ThreadDetail, singleRel?: string) => Promise<void>;
+  forkThread: (tid: string) => Promise<ActionResult>;
+  compactThread: (tid: string) => Promise<ActionResult>;
+  startCodeReview: (cwd: string) => Promise<ActionResult>;
+  respondApproval: (requestId: string, decision: "accept" | "acceptForSession" | "decline") => Promise<void>;
+  reconnectHost: () => Promise<void>;
   openFileInPane: (uri: string) => Promise<void>;
   openExternalLink: (url: string) => Promise<void>;
   toggleNotifications: () => Promise<void>;

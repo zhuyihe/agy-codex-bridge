@@ -96,6 +96,14 @@ export function FilesDiffView({ board, detail }: FilesDiffViewProps) {
                   <Button size="sm" loading={isOpen && isLoading && Boolean(cached)} onClick={() => toggleDiff(f.rel)}>
                     {isOpen ? t("收起") : "Diff"}
                   </Button>
+                  {board.canUpdateContext && (
+                    <Button
+                      size="sm"
+                      onClick={() => void board.attachToGemini(detail, f.rel)}
+                    >
+                      {t("附加上下文")}
+                    </Button>
+                  )}
                   {board.canMessageHost && (
                     <Button
                       size="sm"

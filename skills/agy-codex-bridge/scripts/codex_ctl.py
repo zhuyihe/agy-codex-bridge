@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 DEFAULT_CODEX_HOME = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 ROLLOUT_TAIL_BYTES = 65536
 WINDOWS_CMDLINE_UTF16_LIMIT = 30000
 BUNDLED_CODEX_CANDIDATES = [
@@ -674,24 +674,28 @@ def cmd_diff(args: argparse.Namespace) -> int:
     root = Path(cwd).resolve()
     if file:
         file = os.path.normpath(file)
+        file_posix = Path(file).as_posix()
         requested_path = _workspace_diff_path(root, file)
+    else:
+        file_posix = None
 
     limit = 16000 if file else 32000
     parts = []
     for extra in ([], ["--cached"]):
         parts.append(subprocess.check_output(
-            ["git", "--literal-pathspecs", "-C", cwd, "diff", *extra, "--relative", "--no-ext-diff", "--no-color", "--", *([file] if file else [])],
+            ["git", "--literal-pathspecs", "-C", cwd, "diff", *extra, "--relative", "--no-ext-diff", "--no-color", "--", *([file_posix] if file_posix else [])],
             stderr=subprocess.PIPE, timeout=5, text=True, encoding="utf-8", errors="replace",
         ))
     remaining = limit - sum(map(len, parts))
     truncated = remaining < 0
     if remaining >= 0:
         untracked = subprocess.check_output(
-            ["git", "--literal-pathspecs", "-C", cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", *([file] if file else [])],
+            ["git", "--literal-pathspecs", "-C", cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", *([file_posix] if file_posix else [])],
             stderr=subprocess.PIPE, timeout=5, text=True, encoding="utf-8", errors="replace",
         ).split("\0")
         for rel in filter(None, untracked):
-            if file and rel != file:
+            rel_posix = Path(rel).as_posix()
+            if file_posix and rel_posix != file_posix:
                 continue
             try:
                 raw_target = requested_path if file else _workspace_diff_path(root, rel)

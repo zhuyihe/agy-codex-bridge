@@ -9,20 +9,23 @@ Orchestrate real Gemini ↔ Codex collaboration while preserving Codex's live co
 
 ## Script Path
 
-Locate `scripts/codex_ctl.py` relative to this loaded `SKILL.md` whenever `GEMINI_CONFIG_DIR` or the install path is customized.
+Prefer the unified pure-Node CLI (`bin/codex-ctl.mjs`, zero Python dependency, native `fs.watch` across macOS/Linux/Windows, plus `fork` and `review` subcommands); the legacy `scripts/codex_ctl.py` remains available for backward compatibility.
 
-- **macOS / Linux (default install — keep this fixed command prefix so the user can approve it once)**:
+- **Cross-platform pure-Node CLI (recommended)**:
+  ```bash
+  # macOS / Linux
+  node ~/.gemini/config/plugins/agy-codex-bridge/bin/codex-ctl.mjs <subcommand> ...
+  ```
+  ```powershell
+  # Windows PowerShell
+  $cfg = if ($env:GEMINI_CONFIG_DIR) { $env:GEMINI_CONFIG_DIR } else { Join-Path $HOME '.gemini\config' }
+  $ctl = Join-Path $cfg 'plugins\agy-codex-bridge\bin\codex-ctl.mjs'
+  node $ctl doctor --json
+  ```
+- **Legacy Python CLI (optional fallback)**:
   ```bash
   python3 ~/.gemini/config/plugins/agy-codex-bridge/skills/agy-codex-bridge/scripts/codex_ctl.py <subcommand> ...
   ```
-- **Windows PowerShell** (do **not** pass unexpanded `~`, Bash `\` line continuations, or CMD `%VAR%` syntax):
-  ```powershell
-  $cfg = if ($env:GEMINI_CONFIG_DIR) { $env:GEMINI_CONFIG_DIR } else { Join-Path $HOME '.gemini\config' }
-  $ctl = Join-Path $cfg 'plugins\agy-codex-bridge\skills\agy-codex-bridge\scripts\codex_ctl.py'
-  $python = if ($env:PYTHON_BIN) { $env:PYTHON_BIN } else { 'python' }
-  & $python $ctl doctor --json
-  ```
-  *(If `python` points to the Microsoft Store alias, set `$env:PYTHON_BIN` or use `py -3`.)*
 
 ## Collaboration Playbooks
 

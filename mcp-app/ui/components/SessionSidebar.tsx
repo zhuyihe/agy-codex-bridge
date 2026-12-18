@@ -70,10 +70,11 @@ export function SessionSidebar({
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(item);
     }
+    const sameDir = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
     const keys = Array.from(map.keys()).sort((a, b) => {
-      if (a === b) return 0;
-      if (a === board.defaultCwd) return -1;
-      if (b === board.defaultCwd) return 1;
+      if (sameDir(a, b)) return 0;
+      if (board.defaultCwd && sameDir(a, board.defaultCwd)) return -1;
+      if (board.defaultCwd && sameDir(b, board.defaultCwd)) return 1;
       const aRun = board.tasks.filter((x) => (x.cwd || "(未指定目录)") === a && x.status === "running").length;
       const bRun = board.tasks.filter((x) => (x.cwd || "(未指定目录)") === b && x.status === "running").length;
       if (aRun !== bRun) return bRun - aRun;
@@ -240,7 +241,9 @@ export function SessionSidebar({
           ) : board.listError && board.tasks.length === 0 ? (
             <div className="empty-state err">
               <p>{t("加载失败：{error}", { error: board.listError })}</p>
-              <Button size="sm" onClick={() => void board.refreshList(true)}>{t("重试")}</Button>
+              <Button size="sm" onClick={() => void (board.connected ? board.refreshList(true) : board.reconnectHost())}>
+                {t(board.connected ? "重试" : "重新连接")}
+              </Button>
             </div>
           ) : grouped.keys.length === 0 ? (
             <div className="empty-state">
@@ -255,7 +258,7 @@ export function SessionSidebar({
               const runCnt = board.filter === "archived" ? 0 : items.filter((i) => i.status === "running").length;
               const historyCnt = board.tasks.filter((x) => (x.cwd || "(未指定目录)") === dir && x.status !== "running").length;
               const showAll = Boolean(expandedFolders[dir]) || Boolean(board.search.trim());
-              const isCurrent = dir === board.defaultCwd;
+              const isCurrent = Boolean(board.defaultCwd && dir.toLowerCase() === board.defaultCwd.toLowerCase());
 
               let shown = items;
               let hiddenCnt = 0;

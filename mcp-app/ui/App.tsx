@@ -16,13 +16,14 @@ export function App() {
   const [updateOpen, setUpdateOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem("agy-codex-bridge.rail-width"));
-      if (Number.isFinite(saved) && saved >= 260 && saved <= 480) return saved;
-    } catch {}
-    return 324;
-  });
+  const [sidebarWidth, setSidebarWidth] = useState<number>(324);
+
+  useEffect(() => {
+    const saved = board.prefs.sidebar_width;
+    if (typeof saved === "number" && Number.isFinite(saved) && saved >= 260 && saved <= 480) {
+      setSidebarWidth(saved);
+    }
+  }, [board.prefs.sidebar_width]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -57,7 +58,7 @@ export function App() {
       root?.removeAttribute("data-resizing");
       try { target.releasePointerCapture(activePointerId); } catch {}
       setSidebarWidth(latestW);
-      try { localStorage.setItem("agy-codex-bridge.rail-width", String(latestW)); } catch {}
+      void board.savePrefs({ sidebar_width: latestW });
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
@@ -71,7 +72,7 @@ export function App() {
     setSidebarWidth((prev) => {
       const next = Math.max(260, Math.min(480, prev + delta));
       appRootRef.current?.style.setProperty("--lg-sidebar-width", `${next}px`);
-      try { localStorage.setItem("agy-codex-bridge.rail-width", String(next)); } catch {}
+      void board.savePrefs({ sidebar_width: next });
       return next;
     });
   };
@@ -79,7 +80,7 @@ export function App() {
   const handleResetResize = () => {
     appRootRef.current?.style.setProperty("--lg-sidebar-width", "324px");
     setSidebarWidth(324);
-    try { localStorage.setItem("agy-codex-bridge.rail-width", "324"); } catch {}
+    void board.savePrefs({ sidebar_width: 324 });
   };
 
   return (

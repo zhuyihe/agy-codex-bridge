@@ -12,6 +12,13 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createRequire } from "node:module";
 import { applyUpdate, checkForUpdate, readPluginManifest } from "../mcp-app/updater.mjs";
+import { runNativeDoctor } from "../core/doctor.mjs";
+import { AppServerEngine } from "../core/engines/app-server-engine.mjs";
+import { chooseExecutionEngine } from "../core/engines/router.mjs";
+import { readWorkspaceDiff } from "../core/git.mjs";
+import { expandHome, normalizeDisplayPath, normalizePathForCompare, resolveCodexCommand } from "../core/paths.mjs";
+import { atomicWriteFileSync, createRollingLogger, sanitizeMetaForCache } from "../core/store.mjs";
+import { readThreadTimelineNative } from "../core/timeline.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { z } = createRequire(new URL("../mcp-app/package.json", import.meta.url))("zod");
@@ -31,6 +38,7 @@ const notifications = [];
 const codexCalls = [];
 const arenaCalls = [];
 const cleanupTimers = [];
+let timelineParses = 0;
 let arenaFixture;
 let arenaMergeConflict = false;
 let arenaMergeCleanupPartial = false;
@@ -40,6 +48,7 @@ let statsHook;
 let rolloutReads = 0, rolloutBytes = 0, indexReads = 0, gitReads = 0;
 let writeSummaryCache;
 let now = Date.now();
+const codexSubArgs = (args) => (args[0] && String(args[0]).endsWith("codex.js") ? args.slice(1) : args);
 
 function writeFixtureCommit(dir, message, parent = []) {
   const tree = execFileSync("git", ["-C", dir, "write-tree"], { encoding: "utf8" }).trim();
@@ -78,7 +87,8 @@ try {
       fs.utimesSync(idleFile, yesterday, yesterday);
     }
   }
-  fs.utimesSync(file, new Date(now), new Date(now + 1000));
+  const activeMtime = Math.max(now, Date.now()) + 2000;
+  fs.utimesSync(file, new Date(activeMtime), new Date(activeMtime));
   const instrumentedFs = {
     ...fs,
     openSync(file, ...args) { const fd = fs.openSync(file, ...args); fds.set(fd, String(file)); return fd; },
@@ -130,9 +140,14 @@ try {
         statsHook = undefined;
         await hook();
       }
-      if (args.includes("unarchive")) {
+      if (args.includes("unarchive") || args.includes("archive") || args.includes("delete")) {
         codexCalls.push({ binary, args, options });
-        if (unarchiveError) throw new Error("unarchive failed");
+        if (args.includes("unarchive") && unarchiveError) throw new Error("unarchive failed");
+        if (args.includes("delete")) {
+          const tid = args.at(-1);
+          const targetFile = path.join(sessions, `rollout-${tid}.jsonl`);
+          if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile);
+        }
         return { stdout: "", stderr: "" };
       }
       const ctlIdx = args.findIndex((arg) => typeof arg === "string" && arg.endsWith("codex_ctl.py"));
@@ -170,6 +185,32 @@ try {
     applyUpdate,
     checkForUpdate,
     readPluginManifest,
+    expandHome,
+    normalizeDisplayPath,
+    normalizePathForCompare,
+    resolveCodexCommand,
+    atomicWriteFileSync,
+    createRollingLogger,
+    sanitizeMetaForCache,
+    readWorkspaceDiff,
+    runNativeDoctor,
+    AppServerEngine,
+    chooseExecutionEngine: () => "cli",
+    readThreadTimelineNative: (...a) => { timelineParses++; return readThreadTimelineNative(...a); },
+    arenaPrep: async ({ cwd: c, arenaId }) => {
+      arenaCalls.push(["arena-prep", "--cwd", c, "--arena-id", arenaId, "--json"]);
+      return arenaFixture;
+    },
+    arenaMerge: async ({ repo: r, worktree: w, branch: b, expectedBranch, cleanupWorktree, cleanupBranch }) => {
+      arenaCalls.push(["arena-merge", "--repo", r, "--worktree", w, "--branch", b, "--expected-branch", expectedBranch, "--cleanup-worktree", cleanupWorktree, "--cleanup-branch", cleanupBranch, "--json"]);
+      if (arenaMergeConflict) return { status: "conflict", conflicts: ["tracked.txt"] };
+      if (arenaMergeCleanupPartial) return { status: "merged", merged_branch: "arena-b", cleaned: false, cleanup_errors: ["worktree busy"], remaining_worktrees: [arenaFixture.worktree_a], remaining_branches: [arenaFixture.branch_a] };
+      return { status: "merged", merged_branch: b, cleaned: true };
+    },
+    arenaDiscard: async ({ repo: r, worktrees, branches }) => {
+      arenaCalls.push(["arena-discard", "--repo", r, ...worktrees.flatMap((wt) => ["--worktree", wt]), ...branches.flatMap((br) => ["--branch", br]), "--json"]);
+      return { status: "discarded", cleaned: true };
+    },
     setImmediate(callback) {
       if (pauseIndex) indexCallbacks.push(callback);
       else setImmediate(callback);
@@ -222,9 +263,9 @@ try {
   pauseIndex = false;
   setImmediate(indexCallbacks.shift());
   await gitStart;
-  await vm.runInContext("resolvePythonCommand()", context);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(pythonCalls.includes("timeline"), "Python starts while Git statistics are still pending");
+  assert.ok(timelineParses > 0, "native Node timeline parsing runs without spawning Python");
+  assert.equal(pythonCalls.length, 0, "timeline must never spawn Python");
   releaseGit();
   const [filteredResult, emptyResult, focusResult] = await Promise.all([filteredRequest, emptyRequest, focusRequest]);
   const coldFiltered = filteredResult.structuredContent;
@@ -406,7 +447,7 @@ try {
 
   const timeline = () => handlers.get("app_get_timeline")({ thread_id: "active", limit: 40 });
   await timeline();
-  const parsed = pythonCalls.filter((cmd) => cmd === "timeline").length;
+  const parsed = timelineParses;
   reads = rolloutReads;
   fs.appendFileSync(path.join(cwd, "tracked.txt"), "added\n");
   const newFile = path.join(cwd, "untracked.txt");
@@ -416,7 +457,7 @@ try {
   assert.equal(gitReads, gitBefore, "rapid timeline requests reuse the same Git results");
   now += 2501;
   const changed = (await timeline()).structuredContent;
-  assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed, "timeline cache must avoid Python parsing");
+  assert.equal(timelineParses, parsed, "timeline cache must avoid reparsing");
   assert.equal(rolloutReads, reads);
   const trackedChange = changed.changed_files.find((f) => f.rel === "tracked.txt");
   assert.deepEqual([trackedChange.added, trackedChange.deleted], [1, 0], "Git data stays fresh on a timeline cache hit");
@@ -425,10 +466,10 @@ try {
   fs.unlinkSync(newFile);
   await handlers.get("app_get_timeline")({ thread_id: "active", limit: 20 });
   await timeline();
-  assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed + 1, "different limits retain independent cached timelines");
+  assert.equal(timelineParses, parsed + 1, "different limits retain independent cached timelines");
   fs.appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } }) + "\n");
   assert.equal((await timeline()).structuredContent.status, "running");
-  assert.equal(pythonCalls.filter((cmd) => cmd === "timeline").length, parsed + 2);
+  assert.equal(timelineParses, parsed + 2);
   now = Math.floor(fs.statSync(file).mtimeMs / 1000) * 1000;
   vm.runInContext('upsertTrackedTask({thread_id:"active",status:"failed",error:"resume crashed",role:"review",model:"test-model",label:"失败任务",allowed_files:["x.py"]})', context);
   for (const task of [(await handlers.get("app_list_tasks")({ query: "active" })).structuredContent.tasks[0], (await timeline()).structuredContent]) {
@@ -589,7 +630,7 @@ try {
   assert.equal(handoff.handoff_from, "active"); assert.equal(handoff.role, "review"); assert.equal(handoff.cwd, cwd);
   assert.equal(handoff.status, "spawning");
   const launch = spawned.at(-1);
-  assert.equal(launch.args[0], "exec"); assert.ok(!launch.args.includes("resume"));
+  assert.equal(codexSubArgs(launch.args)[0], "exec"); assert.ok(!launch.args.includes("resume"));
   assert.equal(launch.args[launch.args.indexOf("-s") + 1], "workspace-write", "unchanged roles inherit the explicit sandbox");
   assert.equal(launch.args[launch.args.indexOf("-m") + 1], "custom-model");
   assert.equal(launch.args.at(-1), "-");
@@ -613,7 +654,7 @@ try {
   const resumed = (await guidance({ thread_id: "active", message: "继续审阅" })).structuredContent;
   const resumeWorker = spawned.at(-1);
   assert.equal(resumed.mode, "exec_resume");
-  assert.deepEqual(Array.from(resumeWorker.args.slice(0, 4)), ["exec", "resume", "-c", 'sandbox_mode="workspace-write"']);
+  assert.deepEqual(Array.from(codexSubArgs(resumeWorker.args).slice(0, 4)), ["exec", "resume", "-c", 'sandbox_mode="workspace-write"']);
   assert.equal(resumeWorker.args.at(-1), "-");
   assert.ok(resumeWorker.stdinText.includes("- tracked.txt"));
   assert.ok(resumeWorker.stdinText.includes("P0/P1"));
@@ -629,7 +670,7 @@ try {
   assert.equal((await timeline()).structuredContent.stoppable, false);
   vm.runInContext('upsertTrackedTask({thread_id:"active",role:"research",sandbox:undefined,status:"idle"})', context);
   await guidance({ thread_id: "active", message: "继续调研" });
-  assert.equal(spawned.at(-1).args[3], 'sandbox_mode="read-only"', "read-only roles default correctly on resume");
+  assert.equal(codexSubArgs(spawned.at(-1).args)[3], 'sandbox_mode="read-only"', "read-only roles default correctly on resume");
   spawned.at(-1).child.emit("close", 1, null);
   assert.equal((await timeline()).structuredContent.status, "failed");
   assert.match((await timeline()).structuredContent.error, /code 1/);
@@ -642,7 +683,7 @@ try {
   ].map((event) => JSON.stringify(event)).join("\n") + "\n");
   vm.runInContext('upsertTrackedTask({thread_id:"ro-override",role:"dev",sandbox:"workspace-write",status:"idle"})', context);
   await guidance({ thread_id: "ro-override", message: "继续只读复核" });
-  assert.equal(spawned.at(-1).args[3], 'sandbox_mode="read-only"', "observed read-only rollout overrides stale meta.sandbox on guidance");
+  assert.equal(codexSubArgs(spawned.at(-1).args)[3], 'sandbox_mode="read-only"', "observed read-only rollout overrides stale meta.sandbox on guidance");
   spawned.at(-1).child.emit("close", 0, null);
   await handlers.get("app_handoff_task")({ thread_id: "ro-override" });
   assert.equal(spawned.at(-1).args[spawned.at(-1).args.indexOf("-s") + 1], "read-only", "observed read-only rollout overrides stale meta.sandbox on handoff");
@@ -676,7 +717,7 @@ try {
   assert.equal(resumedQueue.mode, "exec_resume");
   assert.equal(resumedQueue.override_applied, undefined);
   assert.equal(resumedQueue.model_note_code, undefined);
-  assert.equal(spawned.at(-1).args[3], 'sandbox_mode="read-only"');
+  assert.equal(codexSubArgs(spawned.at(-1).args)[3], 'sandbox_mode="read-only"');
   assert.equal(spawned.at(-1).args.at(-1), "-");
   assert.ok(spawned.at(-1).stdinText.includes("- safe.txt"));
   assert.ok(!spawned.at(-1).args.includes("-m"));
@@ -890,7 +931,7 @@ try {
   const ctlBeforeReject = arenaCalls.length;
   for (const action of ["adopt_a", "adopt_b", "discard"]) await assert.rejects(resolveArena({ arena_id: arena.arena_id, action }), /先停止/);
   assert.equal(arenaCalls.length, ctlBeforeReject, "live candidates block Git mutations");
-  now += 2000;
+  now = Math.max(now + 2000, Math.ceil(fs.statSync(arenaFile).mtimeMs) + 1000);
   workerA.child.emit("close", 0, null);
   assert.equal((await listArenas())[0].status, "running", "one live lane keeps arena running");
   workerB.child.emit("close", 1, null);

@@ -80,6 +80,8 @@ jobs:
           git diff --ignore-cr-at-eol --exit-code -- mcp-app/dist/
       - name: Run Node server cache & regression tests
         run: node tests/test_server_cache.mjs
+      - name: Run pure-Node core, Arena, Timeline & AppServerEngine tests
+        run: node tests/test_core_and_engines.mjs
       - name: Run plugin updater tests
         run: node tests/test_updater.mjs
       - name: Installer dry-run check

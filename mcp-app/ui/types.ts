@@ -12,6 +12,27 @@ export interface BoardPrefs {
   default_effort: string;
   default_sandbox: "workspace-write" | "read-only";
   default_worktree: boolean;
+  sidebar_width?: number;
+  engine_mode?: "auto" | "app-server" | "cli";
+  approval_mode?: "guardian" | "interactive";
+}
+
+export interface PendingApproval {
+  request_id: string;
+  method: string;
+  thread_id?: string | null;
+  turn_id?: string | null;
+  title: string;
+  detail: string;
+  created_at: number;
+}
+
+export interface EngineStatus {
+  running: boolean;
+  degraded: boolean;
+  degraded_reason?: string;
+  active_turns?: number;
+  detail?: string;
 }
 
 export const ROLE_META: Record<WorkerRole, { label: string }> = {
@@ -73,7 +94,7 @@ export interface BoardMetrics {
 export interface ModelCatalog {
   default_model: string;
   default_effort: string;
-  models: { slug: string; efforts: string[] }[];
+  models: { slug: string; display_name?: string; priority?: number; default_effort?: string; efforts: string[] }[];
 }
 
 export interface TimelineEvent {
@@ -102,6 +123,10 @@ interface ChangedFile {
 
 export interface ThreadDetail extends TaskItem {
   live_tail?: string[];
+  streaming_text?: string;
+  pending_approvals?: PendingApproval[];
+  live_rev?: number;
+  engine?: string;
   turn_id?: string;
   tool_count_in_turn?: number;
   last_user?: string;

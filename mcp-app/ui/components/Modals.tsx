@@ -70,7 +70,7 @@ export function Modals({
   );
 
   const modelItems = useMemo(
-    () => board.modelCatalog.models.map((m) => ({ value: m.slug, label: m.slug })),
+    () => board.modelCatalog.models.map((m) => ({ value: m.slug, label: m.display_name || m.slug })),
     [board.modelCatalog.models],
   );
 
@@ -868,6 +868,39 @@ export function Modals({
                 aria-label={t("新建任务默认 Worktree 隔离")}
                 checked={board.prefs.default_worktree}
                 onCheckedChange={(checked) => void board.savePrefs({ default_worktree: checked })}
+              />
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("执行引擎")}</strong>
+              </div>
+              <Select
+                size="sm"
+                aria-label={t("执行引擎")}
+                value={board.prefs.engine_mode || "auto"}
+                onValueChange={(v) => void board.savePrefs({ engine_mode: v as "auto" | "app-server" | "cli" })}
+                items={[
+                  { value: "auto", label: t("自动（优先 App-Server）") },
+                  { value: "app-server", label: t("仅 App-Server") },
+                  { value: "cli", label: t("兼容 CLI 模式") },
+                ]}
+              />
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>{t("审批策略")}</strong>
+              </div>
+              <Select
+                size="sm"
+                aria-label={t("审批策略")}
+                value={board.prefs.approval_mode || "guardian"}
+                onValueChange={(v) => void board.savePrefs({ approval_mode: v as "guardian" | "interactive" })}
+                items={[
+                  { value: "guardian", label: t("Guardian 自动审查") },
+                  { value: "interactive", label: t("看板人工审批") },
+                ]}
               />
             </div>
           </section>

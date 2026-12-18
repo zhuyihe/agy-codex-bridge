@@ -164,18 +164,14 @@ function main() {
   }
   console.log('安装完成 / Installed');
 
-  const script = path.join(target, 'skills', 'agy-codex-bridge', 'scripts', 'codex_ctl.py');
-  const py = resolvePythonCommand(windows);
-  const doctor = py
-    ? spawnSync(py.cmd, [...py.prefixArgs, script, 'doctor', '--json'], {
-        encoding: 'utf8', timeout: 30000, windowsHide: true,
-        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' },
-      })
-    : { error: new Error('Python 3.9+ not found (checked PYTHON_BIN, python, py -3, python3)'), status: 1, stdout: '', stderr: '' };
+  const script = path.join(target, 'bin', 'codex-ctl.mjs');
+  const doctor = spawnSync(process.execPath, [script, 'doctor', '--json'], {
+    encoding: 'utf8', timeout: 30000, windowsHide: true,
+  });
   if (doctor.error || doctor.status !== 0) {
     console.log(`安装检查未完成 / Environment check could not run: ${doctor.error?.message || doctor.stderr.trim()}`);
-    console.log('请安装 Python 3.9+（或设置 PYTHON_BIN）后运行 / Install Python 3.9+ (or set PYTHON_BIN) and run:');
-    console.log(windows ? `& python "${script}" doctor --json` : `python3 "${script}" doctor --json`);
+    console.log('请检查 Node.js 20+ 与 Codex CLI 环境后运行 / Check Node.js 20+ and Codex CLI, then run:');
+    console.log(`node "${script}" doctor --json`);
     return;
   }
   const report = JSON.parse(doctor.stdout);

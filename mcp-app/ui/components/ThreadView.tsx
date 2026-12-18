@@ -296,6 +296,15 @@ export function ThreadView({
                 <div className="home-actions">
                   <Button variant="filled" icon={<PlusIcon />} onClick={onOpenNewTask}>{t("新建任务")}</Button>
                   <Button icon={<SplitIcon />} onClick={onOpenNewArena}>{t("发起双路擂台")}</Button>
+                  {board.defaultCwd && (
+                    <Button
+                      icon={<SparklesIcon />}
+                      loading={board.reviewStarting}
+                      onClick={() => void board.startCodeReview(board.defaultCwd)}
+                    >
+                      {t("一键代码审查")}
+                    </Button>
+                  )}
                   <Button icon={<CommandIcon />} onClick={onOpenPalette}>{t("命令面板")}</Button>
                 </div>
 
@@ -347,6 +356,20 @@ export function ThreadView({
       icon: <HandoffIcon />,
       disabled: !detail || Boolean(board.handingOff[summary.thread_id]),
       onSelect: () => onRequestHandoff(summary.thread_id, taskDisplayTitle(merged!)),
+    }, {
+      label: t("分叉会话"),
+      icon: <SplitIcon />,
+      disabled: !detail || Boolean(board.forking[summary.thread_id]),
+      onSelect: () => void board.forkThread(summary.thread_id),
+    }, {
+      label: t("压缩上下文"),
+      disabled: !detail || Boolean(board.compacting[summary.thread_id]),
+      onSelect: () => void board.compactThread(summary.thread_id),
+    }] : []),
+    ...(board.canMessageHost && detail ? [{
+      label: t("新对话审阅"),
+      icon: <SparklesIcon />,
+      onSelect: () => void board.reviewInNewGeminiChat(detail),
     }] : []),
     ...(!summary.spawning ? [archived ? {
       label: t("恢复"),
@@ -373,7 +396,7 @@ export function ThreadView({
   ];
 
   const isHeadless = originKind(merged!) === "headless";
-  const baseModelItems = board.modelCatalog.models.map((m) => ({ value: m.slug, label: m.slug }));
+  const baseModelItems = board.modelCatalog.models.map((m) => ({ value: m.slug, label: m.display_name || m.slug }));
   const modelItems = board.draftModel.trim() && !baseModelItems.some((m) => m.value === board.draftModel)
     ? [...baseModelItems, { value: board.draftModel, label: board.draftModel }]
     : baseModelItems;
@@ -508,6 +531,44 @@ export function ThreadView({
             </div>
           )}
 
+          {(detail?.pending_approvals?.length ?? 0) > 0 && (
+            <div className="reading-col guard-wrap">
+              {detail!.pending_approvals!.map((req) => (
+                <div key={req.request_id} className="guard-inline" role="alert">
+                  <div className="guard-copy">
+                    <strong><AlertIcon className="ui-ico" /> {req.title}</strong>
+                    <p className="mono">{req.detail}</p>
+                  </div>
+                  <div className="guard-actions">
+                    <Button
+                      size="sm"
+                      variant="filled"
+                      loading={Boolean(board.respondingApproval[req.request_id])}
+                      onClick={() => void board.respondApproval(req.request_id, "accept")}
+                    >
+                      {t("允许本次")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      loading={Boolean(board.respondingApproval[req.request_id])}
+                      onClick={() => void board.respondApproval(req.request_id, "acceptForSession")}
+                    >
+                      {t("本会话允许")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      destructive
+                      loading={Boolean(board.respondingApproval[req.request_id])}
+                      onClick={() => void board.respondApproval(req.request_id, "decline")}
+                    >
+                      {t("拒绝")}
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {summary.spawning ? (
             <div className="reading-col detail-loading">
               <div className="sb-loading-pill">
@@ -533,6 +594,9 @@ export function ThreadView({
               {groupedEvents.map((item, idx) => {
                 if (item.type === "aborted") {
                   return <div key={stableMsgKey("ab", item.ev.turn_id, item.ev.ts, item.ev.title)} className="turn-divider">{item.ev.title || t("执行已中断")}</div>;
+                }
+                if (item.type === "compacted") {
+                  return <div key={stableMsgKey("cp", item.ev.turn_id, item.ev.ts, item.ev.title)} className="turn-divider">{t("上下文已压缩")}</div>;
                 }
                 if (item.type === "work") {
                   const isActive = idx === groupedEvents.length - 1 && merged?.status === "running";
@@ -647,6 +711,19 @@ export function ThreadView({
                 );
               })}
 
+              {merged?.status === "running" && detail?.streaming_text && (
+                <article className="msg-codex">
+                  <header className="msg-role-head codex">
+                    <span className="role-chip sender-codex">
+                      <Spinner size="sm" aria-label={t("正在执行")} />
+                      <span>Codex</span>
+                    </span>
+                    <span className="msg-role-tag">{t("正在执行")}</span>
+                  </header>
+                  <MarkdownView content={detail.streaming_text} locale={board.locale} />
+                </article>
+              )}
+
               {liveLines.length > 0 && (
                 <section className="live-terminal">
                   <div className="live-terminal-head">
@@ -735,6 +812,14 @@ export function ThreadView({
                 </div>
 
                 <div className="composer-right">
+                  {board.canUpdateContext && detail && (
+                    <Button
+                      size="sm"
+                      onClick={() => void board.attachToGemini(detail)}
+                    >
+                      {t("附加上下文")}
+                    </Button>
+                  )}
                   {board.canMessageHost && detail && (
                     <Button
                       size="sm"

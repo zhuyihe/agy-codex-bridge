@@ -1,44 +1,63 @@
-# agy-codex-bridge (`v0.5.3`) — Antigravity × Codex 跨 Agent 协作与实时任务看板
+# agy-codex-bridge (`v0.6.0`) — Antigravity × Codex 跨 Agent 协作与实时任务看板
 
 <p align="left">
   <strong>让 Antigravity 里的 Gemini 与本地 Codex CLI / Codex Desktop 真正形成“思考调度 × 并行执行”的闭环协作。</strong><br/>
-  Zero-server, event-driven cross-agent orchestration, Dual-Worktree Arena, Shadow Guard, and live multi-Codex task board for Antigravity.
+  Pure-Node zero-Python core, App-Server v2 dual-engine orchestration (streaming / steer / graceful interrupt / fork / native review / interactive approvals), Dual-Worktree Arena, Shadow Guard, and Apple Liquid Glass live task board for Antigravity.
 </p>
+
+> 🚀 **新手保姆级图文教程（附 8 张高清操作截图）**：请参阅 [docs/QUICKSTART.md](./docs/QUICKSTART.md)  
+> 📖 **进阶技术文档与排障指南**：请参阅 [docs/GUIDE.md](./docs/GUIDE.md) ｜ 📝 **版本变更记录**：请参阅 [CHANGELOG.md](./CHANGELOG.md)
+
+![Codex Tasks 实时任务看板总览](./docs/images/01-board-overview.png)
 
 ---
 
-## 为什么做 agy-codex-bridge？ / Why agy-codex-bridge?
+## `v0.6.0` 核心亮点 / What's New in `v0.6.0`
 
-传统的跨 Agent 调用通常每次起一个一次性子进程（丢上下文、慢、用户看不见过程），或者需要起常驻 HTTP/WebSocket 服务器与数据库。  
-**agy-codex-bridge** 完全基于操作系统原生原语与 Antigravity 异步机制打造：
-
-- **事件驱动等待（Event-Driven Watching）**：下发任务走 `codex queue`（空闲无头会话自动走 `codex exec resume` 原地续接上下文，并保留原有 `sandbox_mode`），CLI 等待主路径在 macOS 用原生 `kqueue`、Linux 用零依赖 `ctypes` `inotify`（附带定期兜底检查），Windows 用 0.25s 显式轮询兜底，任务完成自动唤醒 Gemini。
-- **长任务非破坏性巡检（Never Kill on Timeout）**：`codex_ctl.py` 默认 `--timeout 0` 不强杀运行中的 Codex；即使显式传入超时阈值，也只脱离返回 `still_running: true` 与当前已采集的 `thread_id`，配合 Antigravity 定时提醒主动巡检进度。
-- **双 Worktree 同题擂台（Arena / Best-of-N）**：同一任务一键派出两套模型/策略在隔离 Git Worktree 中并行对决，并排比对状态、改动量、测试摘录与结论；一键采纳胜出方案并清理临时分支与 worktree（清理失败时会在界面明确提示残留项）。
-- **Shadow Guard 影子防呆员**：解析 `rollout` 增量流时采用零模型开销的启发式规则，实时预警连续报错死循环（Doom Loop）与越界改盘（Scope Violation），提供「让 Gemini 介入」与针对本看板拉起进程的「立即停止」入口。
-- **零外部运行时依赖 & 分阶段缓存冷启**：核心调度器纯 Python 3 标准库实现；MCP App 看板采用 Apple Liquid Glass UI 并打包为单文件自包含产物（`mcp-app/dist/board.html` & `mcp-app/dist/server.mjs`）。无可用磁盘缓存时先秒出 `boot_loading` 占位并后台完成完整索引；命中持久化头尾摘要缓存时直接返回完整列表，打开看板期间每 2.5 秒增量刷新。
+- **纯 Node 统一内核（零 Python 依赖）**：MCP 看板服务（[mcp-app/server.mjs](./mcp-app/server.mjs)）与全新统一 CLI（[bin/codex-ctl.mjs](./bin/codex-ctl.mjs)）共用 [core/](./core/) 模块化内核，全面采用 Node 原生 `fs.watch`、原生 Git/Diff/Arena 引擎与 `codex doctor --json` 融合诊断；Windows / macOS / Linux 三端均不再需要安装 Python（旧版 `codex_ctl.py` 仍保留并同步修复关键 Bug 以向后兼容）。
+- **`codex app-server` v2 双引擎架构**：新增懒启动常驻 `AppServerEngine` + 智能路由 `EngineRouter`（自动识别 Desktop 会话与 `thread-writer-locks`，保留 Desktop-First 体验；3 次连续异常自动熔断降级至 CLI 模式）：
+  - **真流式输出 & 实时纠偏（`turn/steer`）**：运行中 750ms 轻量内存增量拉取流式文本与实时终端输出，支持轮次进行中直接注入纠偏指令；
+  - **跨平台优雅中断（`turn/interrupt`）**：彻底解决 Windows 下强杀子进程可能残留孤儿进程的问题；
+  - **原生会话分叉（`thread/fork`）与原地压缩（`thread/compact/start`）**：一键分叉保留 100% Prompt Cache，或原地压缩长上下文；
+  - **原生代码审查（`review/start`）**：首页新增 **「一键代码审查」** 快捷入口；
+  - **交互式审批 & Guardian 自动审查**：可在设置中切换 **Guardian 自动审查** 或 **看板人工审批**（会话内弹出「允许本次 / 本会话允许 / 拒绝」卡片）。
+- **深度适配 Antigravity `v2.41+` 平台能力**：
+  - `aux_pane` 启用 `hideFloatingComposer: true`，最大化侧边栏不再遮挡底部指导输入框；
+  - 新增 **「附加上下文」**（`updateModelContext`）将 Codex 结论或单文件 Diff 以胶囊形式挂载到 Gemini 输入框；
+  - 新增 **「新对话审阅」**（`target: "new"`）在同项目后台开启独立 Gemini 审阅会话；
+  - 内置独立只读审查代理 [agents/codex-reviewer.md](./agents/codex-reviewer.md)，并补齐 `plugin.json` 官方 `$schema`、`license`、`keywords` 与 `mcp_config.json` `timeoutSeconds: 120`。
+- **稳定性与性能全面加固**：
+  - 进程级 `uncaughtException` / `unhandledRejection` 兜底 + 2MB 滚动日志（`server.log`）+ 唯一临时文件抗 Windows 锁重试原子写盘；
+  - `rollout-summary-cache.json` 剔除 ~28KB `base_instructions` 冗余字段，缓存体积缩减 **~30 倍**；
+  - 修复 Windows 盘符大小写过滤失败、子目录未跟踪新文件单文件 Diff 为空、`~\` 展开、`turn_context.cwd` 不同步及 Codex `0.177.4` `persistent` 思考强度被过滤问题；
+  - 前端新增 `app.connect()` 指数退避自动重连 + 手动「重新连接」、Diff 并发队列限流（≤2）以及侧栏宽度服务端持久化。
 
 ---
 
 ## 核心架构 / Architecture
 
 ```text
-Antigravity (Gemini 主控 / 架构师 / 审阅)
-  ├── 1. 派单、续聊与擂台 (codex_ctl.py)
-  │     ├── Desktop 活跃会话 ──▶ codex queue --thread <ID> --message ...
-  │     ├── 无头/已退出会话  ──▶ codex exec resume -c sandbox_mode="<preserved_or_override>"
-  │     └── 全新/擂台隔离    ──▶ codex exec --json [-m model] [--worktree] / arena-prep
+Antigravity v2.41+ (Gemini 主控 / 子代理 / MCP App)
+  ├── 1. 统一纯 Node 内核 (core/) — 零 Python 依赖
+  │     ├── paths.mjs / store.mjs      ──▶ 跨平台路径归一化 + 抗锁原子写盘 + 滚动日志 + 30x 瘦身缓存
+  │     ├── timeline.mjs / guard.mjs   ──▶ Rollout 时间线(含 compaction 分割线) + 唯一真相源 Shadow Guard
+  │     ├── git.mjs / arena.mjs        ──▶ 原生 Git Diff(POSIX 路径修复) / Numstat / 双 Worktree 擂台
+  │     └── doctor.mjs                 ──▶ 环境自检 + 原生 `codex doctor --json` 融合诊断
   │
-  ├── 2. 事件驱动唤醒 (macOS kqueue / Linux inotify / Windows 0.25s poll)
-  │     └── 监听 CODEX_HOME/sessions/**/rollout-*.jsonl ──▶ 关联新轮 task_started 后捕获完成唤醒 Gemini
+  ├── 2. 双引擎执行与路由 (core/engines/)
+  │     ├── AppServerEngine (主引擎)   ──▶ 常驻 `codex app-server --listen stdio://`
+  │     │     └── thread/start · turn/steer · turn/interrupt · thread/fork · review/start · compact · approvals · rateLimits
+  │     └── CliRolloutEngine (协同/兜底)──▶ Desktop-First `codex queue --resume` / `codex exec` / `fs.watch`
   │
-  └── 3. Codex Tasks 实时看板 (MCP App: aux_pane 侧边栏 + global 全屏)
-        ├── 总览首屏：今日活跃、Prompt Cache 命中率、运行中 Worker、最近会话
-        ├── 键盘优先交互：⌘K 全局指令栏、角色动态快捷胶囊、中英双语 i18n、亮/暗主题
-        ├── 双 Worktree 擂台：A/B 并排对比、Gemini 裁判（发统计/测试摘录/结论）、一键合并并清理
-        ├── Shadow Guard 预警：启发式死循环与越界预警、运行中 Live Tail、立即停止（本看板进程）/让 Gemini 介入
-        ├── 全生命周期管理：角色标签、接力（Handoff，>=75% 重点提示，任意水位可手动发起）、归档与恢复
-        └── 工程级代码审查：行号对照 Unified Diff、单文件「审阅」与「全部 Diff 发给 Gemini」
+  ├── 3. Codex Tasks 实时看板 (MCP App: aux_pane 侧边栏 + global 全屏)
+  │     ├── 首页工作台：今日活跃、Cache 命中、运行中 Worker、最近会话、一键代码审查
+  │     ├── 会话协同：流式输出、实时纠偏、交互审批卡片、分叉/压缩/接力、附加上下文、新对话审阅
+  │     ├── 双 Worktree 擂台：A/B 并排对比、Gemini 裁判、一键合并并清理
+  │     └── 工程级代码审查：行号对照 Diff、单文件「附加上下文」/「审阅」与「全部 Diff 发给 Gemini」
+  │
+  └── 4. 插件扩展组件
+        ├── bin/codex-ctl.mjs          ──▶ 统一纯 Node CLI（macOS / Linux / Windows 原生 fs.watch）
+        └── agents/codex-reviewer.md   ──▶ 内置独立只读代码审查代理
 ```
 
 ---
@@ -46,52 +65,49 @@ Antigravity (Gemini 主控 / 架构师 / 审阅)
 ## 快速安装 / Quick Start
 
 ### 前置依赖与平台支持 / Prerequisites & Platform Matrix
-- **Antigravity IDE / Desktop / CLI (`agy`)**
-- **Node.js `>= 20`（推荐 24 LTS）**：需在 **Antigravity GUI 进程可见的 `PATH`** 中（不仅限终端 `node -v`）；本仓库已内嵌自包含构建产物，安装无需 `npm install`。
-- **Python `>= 3.9`**（支持通过 `PYTHON_BIN` 指定绝对路径；Windows 自动探测 `python` → `py -3` → `python3` 并跳过 Microsoft Store 占位别名）
-- **Git** 与 **Codex CLI `>= 0.166.0`**（支持 `codex queue` 并已完成 `codex login`；macOS 会自动探测 `/Applications/ChatGPT.app` 内置的 `codex`，也可通过 `CODEX_BIN` 指定）
+- **Antigravity App `>= 2.41.0`（强烈推荐，修复了旧版宿主 MCP App 缓存与启动竞态 Bug） / IDE / CLI (`agy`)**
+- **Node.js `>= 20`（推荐 22/24 LTS）**：Antigravity App 对 `"command": "node"` 自动支持内置 Node.js 回退；本仓库已内嵌自包含构建产物，安装无需 `npm install`；**不再需要 Python**。
+- **Git** 与 **Codex CLI `>= 0.166.0`（推荐 `>= 0.177.0` 以启用 App-Server v2、原生 `fork` / `review` / `doctor` 与 `persistent` 档位）**，并已完成 `codex login`。
 
 | 平台 / Platform | 支持状态 | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS** | 正式支持 | 原生 `kqueue` 监听；若从 Finder 启动的 Antigravity 找不到 nvm/Homebrew `node`，见下方排障。 |
-| **Linux** | 正式支持 | 原生 `ctypes` `inotify` 监听（不可用时自动降级轮询）。 |
-| **Windows (PowerShell)** | **Preview** | 使用 0.25s 轮询兜底；推荐原生 `codex.exe`（`CODEX_BIN`）或标准 npm 全局 `codex.cmd`（不支持 `.ps1` shim）；`exec`/`resume` 走 stdin 传参免受 32KB 命令行限制；看板「立即停止」在 Windows 为强杀语义，不保证清理经 launcher 拉起的后代进程。 |
+| **macOS** | 正式支持 | 纯 Node 原生 `fs.watch` + `AppServerEngine` 优雅中断与流式输出。 |
+| **Linux** | 正式支持 | 纯 Node 原生 `fs.watch` + `AppServerEngine` 优雅中断与流式输出。 |
+| **Windows (PowerShell)** | **正式支持** | 原生 `fs.watch` + 盘符大小写归一化 + 抗文件锁原子写盘 + `AppServerEngine` 真优雅中断（`turn/interrupt`）；兼容原生 `codex.exe` 与 npm 全局 `codex.cmd`。 |
 
-### 1. 一行安装（推荐，三端统一） / One-Line Install
-
-Antigravity 原生支持跨平台安装，macOS / Linux / Windows 共用同一份 `mcp_config.json`（直接通过 `node` 启动自包含 `mcp-app/dist/server.mjs`）：
+### 1. 安装 / Install
 
 ```bash
-# 从 GitHub 默认分支安装（macOS / Linux / Windows PowerShell 通用）
+# 方式一：通过 Antigravity CLI 从 GitHub 一行安装（三端通用）
 agy plugin install https://github.com/zhuyihe/agy-codex-bridge
 
-# 固定版本安装：下载对应 GitHub Release ZIP 解压后安装本地目录
-agy plugin install /path/to/agy-codex-bridge-v0.5.3
+# 方式二：克隆仓库后使用本地安装器（macOS/Linux 软链，Windows 原子复制）
+git clone https://github.com/zhuyihe/agy-codex-bridge.git
+cd agy-codex-bridge
+node install.mjs
+
+# 卸载
+node install.mjs --uninstall
 ```
-
-> **开发 / 本地软链安装器（可选）**：克隆仓库后也可运行 `node install.mjs`（macOS/Linux 创建软链，Windows 复制并自动排除 `node_modules`），卸载运行 `node install.mjs --uninstall`。
-
-> **macOS GUI `PATH` 排障**：如果从 Finder 启动 Antigravity 时看板报错找不到 `node`（终端 `node -v` 正常但 GUI 环境未继承 nvm/Homebrew `PATH`），不要直接修改已安装插件目录（Antigravity 视其为只读且升级时会被覆盖）。可在用户级 `~/.gemini/config/mcp_config.json` 中手动指向 `which node` 得到的绝对路径并传入 `mcp-app/dist/server.mjs`；若使用本地源码仓库通过 `node install.mjs` 软链开发，也可在源码内改用附带的 `bin/codex-board-server` 包装脚本。
 
 ### 2. 环境自检 / Run Doctor
 
 **macOS / Linux：**
 ```bash
-python3 ~/.gemini/config/plugins/agy-codex-bridge/skills/agy-codex-bridge/scripts/codex_ctl.py doctor --json
+node ~/.gemini/config/plugins/agy-codex-bridge/bin/codex-ctl.mjs doctor --json
 ```
 
 **Windows PowerShell：**
 ```powershell
 $cfg = if ($env:GEMINI_CONFIG_DIR) { $env:GEMINI_CONFIG_DIR } else { Join-Path $HOME '.gemini\config' }
-$ctl = Join-Path $cfg 'plugins\agy-codex-bridge\skills\agy-codex-bridge\scripts\codex_ctl.py'
-$python = if ($env:PYTHON_BIN) { $env:PYTHON_BIN } else { 'python' }
-& $python $ctl doctor --json
+node (Join-Path $cfg 'plugins\agy-codex-bridge\bin\codex-ctl.mjs') doctor --json
 ```
-面板内部也内置了 `app_doctor` 自检引导，遇到缺少 `codex`、版本过低或未登录时会直接在 UI 提示修复命令。
+
+也可以直接在 **Codex Tasks 看板左下角 → 设置 → 运行自检** 查看完整检查项（含 Codex CLI 版本、Node 运行时、Codex Desktop 运行状态及 App-Server 引擎状态）。
 
 ### 3. 打开实时任务看板 / Open Codex Tasks Board
 
-- **侧边栏模式（推荐）**：点击 Antigravity 右侧边栏 **`+`** → 选择 **`Codex Tasks`**（支持对话内 **「发给 Gemini 审阅」**、Diff 页单文件 **「审阅」** 与 **「全部 Diff 发给 Gemini」** 直连当前对话）。
+- **侧边栏模式（推荐）**：点击 Antigravity 右侧边栏 **`+`** → 选择 **`Codex Tasks`**（自动隐藏冲突的底部浮动对话输入框，支持 **「附加上下文」**、**「发给 Gemini 审阅」**、**「新对话审阅」** 及 Diff 单文件审阅）。
 - **全屏宽屏模式**：点击左侧导航栏 **`Codex Tasks`**，双栏统筹多项目、多角色并行 Worker 与双 Worktree 擂台。
 
 ---
@@ -100,40 +116,46 @@ $python = if ($env:PYTHON_BIN) { $env:PYTHON_BIN } else { 'python' }
 
 1. **契约先行 · 零重叠并行开发（Parallel Split Ownership）**：
    - *“按契约先行、文件零重叠的方式，和 Codex 分工并行实现这个需求。”*
-   - Gemini 先锁定接口契约、记录基线（`HEAD`、`git status --short` 及已跟踪 worker 路径的 `git diff HEAD -- <worker_paths>`，未跟踪 worker 路径派单前保持干净）并划定严格互不重叠的文件边界（禁止 worker 擅自 `git commit`）：自己写 A 侧，异步派 Codex 写 B 侧；完成后对照基线核验实际改动并跑统一构建与测试。需要严格证明各自改动归属时，使用独立 worktree。
+   - Gemini 先锁定接口契约并划定互不重叠的文件边界；自己写 A 侧，异步派 Codex 写 B 侧；完成后对照真实 Diff 核验并统一测试。
 2. **写-审分离 · 独立只读门禁（Read-Only Review Gate）**：
-   - *“派一个只读 Codex 独立审查当前改动，按 P0/P1/P2 给出 Pass/Hold 结论。”*（强制 `--sandbox read-only` 新建或复用空闲无头只读线程；纯审查先汇报发现，经你授权后再进入修复与复审闭环直至 `Pass`）
-   - 反向闭环：Codex 改完后，在看板点 **「发给 Gemini 审阅」** 或 Diff 页 **「审阅」** / **「全部 Diff 发给 Gemini」** 一键交回 Gemini 查漏与联调。
+   - *“派一个只读 Codex 独立审查当前改动，按 P0/P1/P2 给出 Pass/Hold 结论。”*
+   - 可直接点击看板首页 **「一键代码审查」**（调用 Codex 原生 `review/start`），或选用内置代理 **`codex-reviewer`**（`agy --agent codex-reviewer`）。
 3. **双 Worktree 同题擂台（Arena）**：
-   - 在看板切到 **`擂台 / Arena`**，输入同一需求并配置 A/B 两路模型或策略，在隔离 worktree 中并行实现与跑测；点 **「Gemini 裁判」** 汇总两路统计、测试摘录与结论（建议结合真实 Diff 复核），点击 **「采纳 A 并合并」** / **「采纳 B 并合并」** / **「放弃并清理」** 并在确认弹窗中确认（合并前主仓库工作区需干净无未提交改动；合并后若清理失败会明确提示残留项）。
-4. **Desktop-First 复用、Shadow Guard 与满血接力**：
-   - 可写任务直接说 *“接着刚才的 Codex 会话继续修第 2 个问题”*，优先复用空闲 Desktop 会话保住 Prompt Cache；
-   - 触发 Shadow Guard 启发式预警时点 **「让 Gemini 介入」** 或 **「立即停止」**（仅限本看板拉起的进程）；上下文 `>= 75%` 会重点提示，任意水位都可点 **「接力」** 开启干净新会话。
+   - 切到 **`擂台 / Arena`**，配置 A/B 两路模型/策略并行在隔离 worktree 中实现并跑测；点击 **「Gemini 裁判」** 对比方案，确认后一键 **「采纳 A 并合并」/「采纳 B 并合并」/「放弃并清理」**。
+4. **会话分叉、原地压缩、交互审批与 Shadow Guard**：
+   - 想基于当前上下文尝试不同思路：点右上角 **`···` → 「分叉会话」**（保留 100% Prompt Cache）；
+   - 上下文水位偏高：可选 **「压缩上下文」**（原地压缩）或 **「接力」**（提取近两轮摘要开启干净新会话）；
+   - 触发 Shadow Guard 预警或审批请求时，可直接在看板点 **「允许本次 / 本会话允许 / 拒绝」**、**「立即停止」**（App-Server 优雅中断）或 **「让 Gemini 介入」**。
 
 ---
 
 ## 常用 CLI 参考 / CLI Reference
 
-```bash
-CTL=~/.gemini/config/plugins/agy-codex-bridge/skills/agy-codex-bridge/scripts/codex_ctl.py
+> 推荐使用统一纯 Node CLI `bin/codex-ctl.mjs`（零 Python 依赖，支持全部原命令并新增 `fork` 与 `review`）。
 
-python3 "$CTL" doctor --json                                 # 环境与平台监听自检
-python3 "$CTL" threads --cwd /path/to/repo                   # 列出当前项目会话（自动过滤 auto-review 子线程）
-python3 "$CTL" send --thread <id_or_title> --resume -m "..." # 派发/续跑任务并事件驱动等待（默认不强杀超时任务）
-python3 "$CTL" new --cwd /path/to/repo --worktree -m "..."   # 在独立 worktree 新建持久化会话
-python3 "$CTL" status --thread <id> --verify-cwd --json      # 只读巡检当前运行状态与 Git 变更
-python3 "$CTL" timeline --thread <id> --verify-cwd --json    # 读取时间线、上下文水位与 Shadow Guard 状态
-python3 "$CTL" diff --thread <id> [--file path/to/file]      # 读取单文件或全量 Git Diff
-python3 "$CTL" archive --thread <id>                         # 安全归档旧会话到 archived_sessions/
-python3 "$CTL" unarchive --thread <id>                       # 从 archived_sessions/ 一键恢复会话
+```bash
+CTL=~/.gemini/config/plugins/agy-codex-bridge/bin/codex-ctl.mjs
+
+node "$CTL" doctor --json                                 # 环境与原生 codex doctor 融合自检
+node "$CTL" threads --cwd /path/to/repo --json            # 列出当前项目会话（自动过滤子线程）
+node "$CTL" send --thread <id_or_title> --resume -m "..." # 派发/续跑任务并事件驱动等待
+node "$CTL" new --cwd /path/to/repo --worktree -m "..."   # 在独立 worktree 新建持久化会话
+node "$CTL" fork --thread <id> -m "..." --json            # 原生分叉已有会话（保留 Prompt Cache）
+node "$CTL" review --cwd /path/to/repo --uncommitted --json # 运行原生非交互代码审查
+node "$CTL" status --thread <id> --verify-cwd --json      # 只读巡检运行状态与 Git 变更
+node "$CTL" timeline --thread <id> --verify-cwd --json    # 读取时间线（含 compaction）、上下文与 Shadow Guard
+node "$CTL" diff --thread <id> [--file path/to/file]      # 读取单文件或全量 Git Diff
+node "$CTL" archive --thread <id>                         # 归档会话
+node "$CTL" unarchive --thread <id>                       # 恢复已归档会话
+node "$CTL" delete --thread <id>                          # 永久删除会话（含孤儿 rollout 兜底清理）
 ```
 
 ### 环境变量 / Environment Variables
 | 变量 / Variable | 默认值 / Default | 说明 / Description |
 | :--- | :--- | :--- |
-| `CODEX_HOME` | `~/.codex` | Codex 会话与状态根目录 |
-| `CODEX_BIN` | 自动探测 | 自定义 `codex` 可执行文件路径 |
-| `PYTHON_BIN` | `python3` / `python` | 自定义 Python 解释器路径 |
+| `CODEX_HOME` | `~/.codex` | Codex 会话、配置与状态根目录 |
+| `CODEX_BIN` | 自动探测 | 自定义 `codex` 可执行文件路径（Windows 推荐指向 `codex.exe` 或 npm `codex.cmd`） |
+| `CODEX_BOARD_DATA_DIR` | `${PLUGIN_DATA}` | 自定义看板数据、缓存与 `server.log` 目录 |
 | `CODEX_BOARD_HTML` | `mcp-app/dist/board.html` | 调试时覆盖前端单文件 HTML 路径 |
 
 ---
@@ -142,13 +164,20 @@ python3 "$CTL" unarchive --thread <id>                       # 从 archived_sess
 
 ```bash
 # 重新打包自包含前端 (dist/board.html) 与服务端 (dist/server.mjs)
-cd mcp-app && npm install && npm run build:ui
+npm --prefix mcp-app ci
+npm --prefix mcp-app run build:ui
 
-# 运行 Python 核心引擎、Arena 与安装器单测
-python3 -m unittest -q tests/test_codex_ctl.py
+# 运行纯 Node 内核、Arena、Timeline、Windows 路径/Diff、AppServerEngine 与 CLI 测试
+node tests/test_core_and_engines.mjs
 
-# 运行 Node 缓存、Shadow Guard、接力与偏好持久化测试
+# 运行 MCP Server 缓存、Shadow Guard、接力、偏好与会话删除回归测试
 node tests/test_server_cache.mjs
+
+# 运行插件自更新器测试
+node tests/test_updater.mjs
+
+# （可选）运行兼容版 Python 引擎单测
+python3 -m unittest -q tests/test_codex_ctl.py
 ```
 
 ---

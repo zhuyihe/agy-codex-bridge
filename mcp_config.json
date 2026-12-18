@@ -5,7 +5,8 @@
       "args": [
         "${PLUGIN_ROOT}/mcp-app/dist/server.mjs",
         "--data_dir=${PLUGIN_DATA}"
-      ]
+      ],
+      "timeoutSeconds": 120
     }
   }
 }

@@ -3,7 +3,7 @@ import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from
 import { z } from "zod";
 import { formatDuration, originKind, runtimeSummary, statusLabel, taskDisplayTitle } from "../helpers";
 import { getLocale, setLocale, t, type LocaleOverride } from "../i18n";
-import { ROLE_META, type BoardPrefs, type TaskItem, type ThreadDetail, type UpdateStatus, type WorkerRole } from "../types";
+import { ROLE_META, type BoardPrefs, type EngineStatus, type PendingApproval, type TaskItem, type ThreadDetail, type UpdateStatus, type WorkerRole } from "../types";
 import type { ActionResult, BoardController, SpawnArenaInput, SpawnTaskInput } from "./boardContract";
 
 declare const __APP_VERSION__: string;
@@ -17,6 +17,9 @@ const DEFAULT_BOARD_PREFS: BoardPrefs = {
   default_effort: "",
   default_sandbox: "workspace-write",
   default_worktree: false,
+  sidebar_width: 324,
+  engine_mode: "auto",
+  approval_mode: "guardian",
 };
 
 type BoardData = Pick<BoardController, "tasks" | "projects" | "metrics" | "modelCatalog" | "doctor">;
@@ -28,11 +31,13 @@ type BoardPayload = Omit<Partial<BoardData>, "modelCatalog"> & {
   cwd?: string;
   focus_thread?: string | null;
   prefs?: Prefs;
+  pending_approvals?: PendingApproval[];
+  engine_status?: EngineStatus | null;
   error?: string;
 };
-type SpawnedTask = Pick<TaskItem, "cwd" | "label" | "role" | "handoff_from"> & { local_id: string };
+type SpawnedTask = Pick<TaskItem, "cwd" | "label" | "role" | "handoff_from"> & { local_id: string; thread_id?: string };
 type Diff = BoardController["diffs"][string];
-type BusyKey = "stopping" | "handingOff" | "restoring" | "cleaning" | "guardBusy" | "reviewingDiff" | "diffLoading";
+type BusyKey = "stopping" | "handingOff" | "restoring" | "cleaning" | "guardBusy" | "reviewingDiff" | "diffLoading" | "forking" | "compacting" | "respondingApproval";
 
 const initialState = {
   tasks: [] as BoardController["tasks"],
@@ -62,7 +67,11 @@ const initialState = {
   initialSettled: false,
   listError: null as BoardController["listError"],
   defaultCwd: "",
+  connected: false,
   canMessageHost: false,
+  canUpdateContext: false,
+  pendingApprovals: [] as PendingApproval[],
+  engineStatus: null as EngineStatus | null,
   notificationsEnabled: true,
   locale: "zh-CN" as ReturnType<typeof getLocale>,
   nowTick: 0,
@@ -85,6 +94,10 @@ const initialState = {
   cleaning: {} as BoardController["cleaning"],
   guardBusy: {} as BoardController["guardBusy"],
   reviewingDiff: {} as BoardController["reviewingDiff"],
+  forking: {} as BoardController["forking"],
+  compacting: {} as BoardController["compacting"],
+  respondingApproval: {} as BoardController["respondingApproval"],
+  reviewStarting: false,
   diffs: {} as BoardController["diffs"],
   diffLoading: {} as BoardController["diffLoading"],
   diffErrors: {} as BoardController["diffErrors"],
@@ -124,6 +137,9 @@ export function useBoard(): BoardController {
   });
   const toastTimer = useRef<number | undefined>(undefined);
   const toastId = useRef(0);
+  const diffQueue = useRef<{ active: number; tasks: (() => void)[] }>({ active: 0, tasks: [] });
+  const reconnectFn = useRef<(() => Promise<void>) | null>(null);
+  const liveRevRef = useRef<number>(0);
 
   function update(patch: Partial<typeof initialState>) {
     state.current = { ...state.current, ...patch };
@@ -211,8 +227,9 @@ export function useBoard(): BoardController {
   }
 
   function selectSpawn(task: SpawnedTask) {
-    const tid = task.local_id;
-    const pending: TaskItem = { ...task, thread_id: tid, status: "running", spawning: true, tracked: true, originator_kind: "headless" };
+    const tid = task.thread_id || task.local_id;
+    const isReal = Boolean(task.thread_id);
+    const pending: TaskItem = { ...task, thread_id: tid, status: "running", spawning: !isReal, tracked: true, originator_kind: "headless" };
     update({ tasks: [pending, ...state.current.tasks.filter((item) => item.thread_id !== tid)], viewMode: "tasks", filter: "all" });
     selectThread(tid);
   }
@@ -244,6 +261,12 @@ export function useBoard(): BoardController {
       default_sandbox: payload.default_sandbox === "workspace-write" || payload.default_sandbox === "read-only"
         ? payload.default_sandbox : cur.default_sandbox,
       default_worktree: typeof payload.default_worktree === "boolean" ? payload.default_worktree : cur.default_worktree,
+      sidebar_width: typeof payload.sidebar_width === "number" && payload.sidebar_width >= 260 && payload.sidebar_width <= 480
+        ? Math.round(payload.sidebar_width) : (cur.sidebar_width ?? 324),
+      engine_mode: payload.engine_mode === "auto" || payload.engine_mode === "app-server" || payload.engine_mode === "cli"
+        ? payload.engine_mode : (cur.engine_mode ?? "auto"),
+      approval_mode: payload.approval_mode === "guardian" || payload.approval_mode === "interactive"
+        ? payload.approval_mode : (cur.approval_mode ?? "guardian"),
     };
     prefs.current.override = next.locale_override;
     prefs.current.themeOverride = next.theme_override;
@@ -278,6 +301,8 @@ export function useBoard(): BoardController {
       patch.doctor = null;
     }
     if (Array.isArray(payload.model_catalog?.models)) patch.modelCatalog = payload.model_catalog;
+    if (Array.isArray(payload.pending_approvals)) patch.pendingApprovals = payload.pending_approvals;
+    if (payload.engine_status !== undefined) patch.engineStatus = payload.engine_status;
 
     if (Array.isArray(payload.tasks)) {
       const tasks = payload.tasks;
@@ -490,13 +515,31 @@ export function useBoard(): BoardController {
     const errors = { ...state.current.diffErrors };
     delete errors[key];
     update({ diffErrors: errors, diffLoading: { ...state.current.diffLoading, [key]: true } });
-    try {
-      const diff = await callTool<Diff>("app_get_diff", { thread_id: tid, file: rel });
-      update({ diffs: { ...state.current.diffs, [key]: diff ?? { diff: "", truncated: false } } });
-    } catch (error) {
-      if (!silent || !state.current.diffs[key]) update({ diffErrors: { ...state.current.diffErrors, [key]: errorText(error) } });
-    } finally {
-      setBusy("diffLoading", key, false);
+
+    const run = async () => {
+      try {
+        const diff = await callTool<Diff>("app_get_diff", { thread_id: tid, file: rel });
+        update({ diffs: { ...state.current.diffs, [key]: diff ?? { diff: "", truncated: false } } });
+      } catch (error) {
+        if (!silent || !state.current.diffs[key]) update({ diffErrors: { ...state.current.diffErrors, [key]: errorText(error) } });
+      } finally {
+        setBusy("diffLoading", key, false);
+        diffQueue.current.active = Math.max(0, diffQueue.current.active - 1);
+        const next = diffQueue.current.tasks.shift();
+        if (next) next();
+      }
+    };
+
+    if (diffQueue.current.active >= 2) {
+      await new Promise<void>((resolve) => {
+        diffQueue.current.tasks.push(() => {
+          diffQueue.current.active += 1;
+          void run().finally(resolve);
+        });
+      });
+    } else {
+      diffQueue.current.active += 1;
+      await run();
     }
   }
 
@@ -803,14 +846,134 @@ export function useBoard(): BoardController {
     }
   }
 
-  async function sendToGemini(prompt: string) {
+  async function sendToGemini(prompt: string, { newConversation = false } = {}) {
     try {
-      const res = await getApp().sendMessage({ role: "user", content: [{ type: "text", text: prompt }] });
+      const payload: Record<string, unknown> = { role: "user", content: [{ type: "text", text: prompt }] };
+      if (newConversation) {
+        payload._meta = { "com.google.antigravity/message": { target: "new" } };
+      }
+      const res = await getApp().sendMessage(payload as Parameters<App["sendMessage"]>[0]);
       if (res?.isError) throw new Error(t("失败"));
-      notifyToast(t("已发送到 Gemini"));
+      notifyToast(t(newConversation ? "已在新 Gemini 对话发起审阅" : "已发送到 Gemini"));
     } catch (error) {
       notifyToast(t("发送失败：{error}", { error: errorText(error) }), true);
     }
+  }
+
+  async function reviewInNewGeminiChat(detail: ThreadDetail) {
+    if (!state.current.canMessageHost) return;
+    const files = (detail.changed_files ?? []).slice(0, 12).map((file) => `${file.code} ${file.rel}`).join("\n");
+    await sendToGemini([
+      `请独立审阅 Codex 会话「${taskDisplayTitle(detail)}」(${detail.thread_id})：`,
+      `- 目录：${detail.cwd}`,
+      `- 状态：${statusLabel(detail.status)} · ${runtimeSummary(detail) || t("默认模型")}`,
+      files ? `- 未提交改动：\n${files}` : "- 未提交改动：无",
+      detail.last_reply && `- 最新回复：\n${detail.last_reply.slice(0, 1200)}`,
+    ].filter(Boolean).join("\n"), { newConversation: true });
+  }
+
+  async function attachToGemini(detail: ThreadDetail, singleRel?: string) {
+    if (!state.current.canUpdateContext) return;
+    try {
+      const title = taskDisplayTitle(detail);
+      let text = [
+        `Codex 会话「${title}」(${detail.thread_id})`,
+        `目录：${detail.cwd}`,
+        `状态：${statusLabel(detail.status)} · ${runtimeSummary(detail) || t("默认模型")}`,
+        detail.last_reply ? `最新回复：\n${detail.last_reply.slice(0, 2000)}` : "",
+      ].filter(Boolean).join("\n");
+      let label = `Codex: ${title.slice(0, 24)}`;
+      if (singleRel) {
+        const res = await callTool<Diff>("app_get_diff", { thread_id: detail.thread_id, file: singleRel });
+        if (res?.diff) {
+          text = `Codex Diff (${singleRel} · ${detail.thread_id}):\n\n\`\`\`diff\n${res.diff}\n\`\`\``;
+          label = `Diff: ${singleRel.split(/[\\/]/).pop()}`;
+        }
+      }
+      await getApp().updateModelContext({
+        content: [{
+          type: "text",
+          text,
+          _meta: { "com.google.antigravity/ui": { label } },
+        } as unknown as { type: "text"; text: string }],
+      });
+      notifyToast(t("已附加到 Gemini 输入框"));
+    } catch (error) {
+      notifyToast(t("发送失败：{error}", { error: errorText(error) }), true);
+    }
+  }
+
+  async function forkThread(tid: string): Promise<ActionResult> {
+    if (state.current.forking[tid]) return { ok: false };
+    setBusy("forking", tid, true);
+    try {
+      const res = await callTool<{ thread_id: string }>("app_fork_task", { thread_id: tid });
+      notifyToast(t("已分叉新会话（保留缓存）"));
+      await refreshList(true);
+      if (res?.thread_id) selectThread(res.thread_id);
+      return { ok: true };
+    } catch (error) {
+      const msg = errorText(error);
+      notifyToast(t("分叉失败：{error}", { error: msg }), true);
+      return { ok: false, error: msg };
+    } finally {
+      setBusy("forking", tid, false);
+    }
+  }
+
+  async function compactThread(tid: string): Promise<ActionResult> {
+    if (state.current.compacting[tid]) return { ok: false };
+    setBusy("compacting", tid, true);
+    try {
+      await callTool("app_compact_task", { thread_id: tid });
+      notifyToast(t("已触发原生上下文压缩"));
+      void refreshList(true);
+      return { ok: true };
+    } catch (error) {
+      const msg = errorText(error);
+      notifyToast(t("压缩失败：{error}", { error: msg }), true);
+      return { ok: false, error: msg };
+    } finally {
+      setBusy("compacting", tid, false);
+    }
+  }
+
+  async function startCodeReview(cwd: string): Promise<ActionResult> {
+    const target = cwd.trim() || state.current.defaultCwd;
+    if (!target || state.current.reviewStarting) return { ok: false };
+    update({ reviewStarting: true });
+    try {
+      const res = await callTool<{ thread_id: string }>("app_review_start", { cwd: target, mode: "uncommitted" });
+      notifyToast(t("已发起原生代码审查"));
+      await refreshList(true);
+      if (res?.thread_id) selectThread(res.thread_id);
+      return { ok: true };
+    } catch (error) {
+      const msg = errorText(error);
+      notifyToast(t("发起审查失败：{error}", { error: msg }), true);
+      return { ok: false, error: msg };
+    } finally {
+      update({ reviewStarting: false });
+    }
+  }
+
+  async function respondApproval(requestId: string, decision: "accept" | "acceptForSession" | "decline") {
+    if (state.current.respondingApproval[requestId]) return;
+    setBusy("respondingApproval", requestId, true);
+    try {
+      await callTool("app_respond_approval", { request_id: requestId, decision });
+      update({ pendingApprovals: state.current.pendingApprovals.filter((a) => a.request_id !== requestId) });
+      notifyToast(t("已提交审批决策"));
+      void refreshList(true);
+    } catch (error) {
+      notifyToast(t("审批失败：{error}", { error: errorText(error) }), true);
+    } finally {
+      setBusy("respondingApproval", requestId, false);
+    }
+  }
+
+  async function reconnectHost() {
+    if (reconnectFn.current) await reconnectFn.current();
   }
 
   async function judgeArena(arenaId: string) {
@@ -1043,34 +1206,85 @@ export function useBoard(): BoardController {
     app.onhostcontextchanged = applyHostCtx;
 
     let connected = false;
-    void (async () => {
+    let disposed = false;
+    let reconnectTimer: number | undefined;
+    let reconnectAttempt = 0;
+
+    const connectHost = async (isManual = false) => {
+      if (disposed || appRef.current !== app) return;
       try {
         await app.connect();
-        if (appRef.current !== app) return;
+        if (disposed || appRef.current !== app) return;
         applyHostCtx(app.getHostContext());
-        update({ canMessageHost: Boolean(app.getHostCapabilities()?.message) });
+        const caps = app.getHostCapabilities();
         connected = true;
+        reconnectAttempt = 0;
+        update({
+          connected: true,
+          listError: null,
+          canMessageHost: Boolean(caps?.message),
+          canUpdateContext: Boolean(caps?.updateModelContext),
+        });
+        if (isManual) notifyToast(t("已重新连接看板服务"));
         const prefsPromise = prefs.current.loaded
           ? Promise.resolve()
           : callTool<Prefs>("app_get_prefs")
             .then((payload) => { if (appRef.current === app) applyPrefsPayload(payload); })
-            .catch(() => {
-              // A preference read failure should not prevent the board from loading.
-            });
+            .catch(() => {});
         await Promise.all([prefsPromise, refreshList(true)]);
         if (appRef.current === app) void checkUpdate(false, true);
       } catch (error) {
-        if (appRef.current === app && !state.current.tasks.length) {
-          update({ initialSettled: true, listError: errorText(error) });
+        if (disposed || appRef.current !== app) return;
+        connected = false;
+        const msg = errorText(error);
+        update({ connected: false, initialSettled: true, listError: msg });
+        if (isManual) notifyToast(t("连接失败：{error}", { error: msg }), true);
+        if (reconnectAttempt < 4) {
+          const delay = Math.min(10000, 1500 * Math.pow(2, reconnectAttempt++));
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = window.setTimeout(() => { void connectHost(false); }, delay);
         }
       }
-    })();
+    };
+    reconnectFn.current = () => connectHost(true);
+    void connectHost(false);
 
     const poll = window.setInterval(() => {
       if (!connected || document.hidden) return;
       void refreshList(false);
       if (state.current.viewMode === "arena") void refreshArenas(false);
     }, 2500);
+
+    let livePolling = false;
+    const livePoll = window.setInterval(() => {
+      if (!connected || document.hidden || livePolling) return;
+      const { selectedId, detail, viewMode } = state.current;
+      if (viewMode !== "tasks" || !selectedId || detail?.status !== "running" || detail?.engine !== "app-server") return;
+      livePolling = true;
+      void callTool<{
+        managed?: boolean;
+        unchanged?: boolean;
+        rev?: number;
+        streaming_text?: string;
+        live_tail?: string[];
+        approvals?: PendingApproval[];
+      }>("app_poll_live", { thread_id: selectedId, since_rev: liveRevRef.current })
+        .then((snap) => {
+          if (!snap?.managed || snap.unchanged || state.current.selectedId !== selectedId || !state.current.detail) return;
+          liveRevRef.current = snap.rev ?? liveRevRef.current;
+          update({
+            detail: {
+              ...state.current.detail,
+              streaming_text: snap.streaming_text ?? state.current.detail.streaming_text,
+              live_tail: snap.live_tail?.length ? snap.live_tail : state.current.detail.live_tail,
+              pending_approvals: snap.approvals ?? state.current.detail.pending_approvals,
+            },
+          });
+        })
+        .catch(() => {})
+        .finally(() => { livePolling = false; });
+    }, 750);
+
     const ticker = window.setInterval(() => {
       const { tasks, arenas, nowTick } = state.current;
       if (tasks.some((task) => task.status === "running") || arenas.some((arena) => arena.status === "running")) {
@@ -1079,9 +1293,13 @@ export function useBoard(): BoardController {
     }, 1000);
 
     return () => {
+      disposed = true;
       window.clearInterval(poll);
+      window.clearInterval(livePoll);
       window.clearInterval(ticker);
       window.clearTimeout(toastTimer.current);
+      window.clearTimeout(reconnectTimer);
+      reconnectFn.current = null;
       detailSeq.current++;
       doctorReq.current.seq++;
       arenaDetailSeq.current++;
@@ -1114,7 +1332,8 @@ export function useBoard(): BoardController {
     setDraftEffort: (effort: string) => setRuntimeDraft(state.current.draftModel, effort),
     refreshList, refreshArchived, refreshDetail, refreshArenas, loadDiff,
     sendGuidance, stopThread, handoffThread, archiveThread, unarchiveThread, deleteThread, setThreadRole, cleanFolderHistory,
-    spawnTask, spawnArena, resolveArena, judgeArena, askGeminiReview, askGuardIntervention, sendDiffReview,
+    spawnTask, spawnArena, resolveArena, judgeArena, askGeminiReview, reviewInNewGeminiChat, attachToGemini, askGuardIntervention, sendDiffReview,
+    forkThread, compactThread, startCodeReview, respondApproval, reconnectHost,
     openFileInPane, openExternalLink, toggleNotifications, toggleLocale, savePrefs, runDoctor, checkUpdate, applyUpdate, copyText, notifyToast, getEffortsForModel,
   }), []);
 
